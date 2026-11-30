@@ -85,7 +85,7 @@ func TestHeartbeatTimesOutWhenPeerSilent(t *testing.T) {
 		t.Fatalf("CreateRoom: %v", err)
 	}
 	now := time.Now().UTC()
-	addRosterPeer(t, m, "silent-peer", now, now)
+	addRosterPeer(t, m, "silent-peer", 2, now, now)
 
 	start := time.Now()
 	if _, err := m.Heartbeat(context.Background(), "silent-peer"); !errors.Is(err, protocol.ErrPeerOffline) {

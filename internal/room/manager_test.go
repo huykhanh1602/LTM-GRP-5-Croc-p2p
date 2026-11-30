@@ -59,20 +59,21 @@ func joinTestRoom(t *testing.T, net *LocalNetwork, roomID string) (*Manager, pro
 
 // addRosterPeer injects a member into the roster exactly as if it had arrived
 // in a PEER_LIST message from the coordinator.
-//
-// TODO(member-3): replaced by the in-memory Signaler in Phase 3; until the
-// relay handshake is agreed there is no real peer list to receive.
-func addRosterPeer(t *testing.T, m *Manager, id string, joinedAt, lastSeen time.Time) protocol.PeerInfo {
+func addRosterPeer(t *testing.T, m *Manager, id string, joinOrder uint64, joinedAt, lastSeen time.Time) protocol.PeerInfo {
 	t.Helper()
 	peer := protocol.PeerInfo{
-		ID:       id,
-		Name:     id,
-		Status:   protocol.PeerOnline,
-		JoinedAt: joinedAt,
-		LastSeen: lastSeen,
+		ID:        id,
+		Name:      id,
+		Status:    protocol.PeerOnline,
+		JoinedAt:  joinedAt,
+		LastSeen:  lastSeen,
+		JoinOrder: joinOrder,
 	}
 	m.mu.Lock()
 	m.peers[id] = peer
+	if joinOrder > m.nextJoinOrder {
+		m.nextJoinOrder = joinOrder
+	}
 	m.mu.Unlock()
 	return peer
 }
@@ -387,12 +388,9 @@ func TestJoinRoomReceivesRosterWithAssignedOrder(t *testing.T) {
 		t.Fatalf("roster order = [%q %q]; want [%q %q]",
 			firstRoster[0].ID, firstRoster[1].ID, coordSelf.ID, firstSelf.ID)
 	}
-	if !firstSelf.JoinedAt.Equal(firstRoster[1].JoinedAt) {
-		t.Fatalf("newcomer JoinedAt = %v; roster says %v (the coordinator must assign it)",
-			firstSelf.JoinedAt, firstRoster[1].JoinedAt)
-	}
-	if firstRoster[1].JoinedAt.Before(firstRoster[0].JoinedAt) {
-		t.Fatal("newcomer was ordered before the coordinator")
+	if firstRoster[0].JoinOrder != 1 || firstRoster[1].JoinOrder != 2 || firstSelf.JoinOrder != 2 {
+		t.Fatalf("join orders = [%d %d] (self=%d); want [1 2] (self=2)",
+			firstRoster[0].JoinOrder, firstRoster[1].JoinOrder, firstSelf.JoinOrder)
 	}
 
 	// The first newcomer left the waiting room, so a second one can use it.
@@ -402,6 +400,9 @@ func TestJoinRoomReceivesRosterWithAssignedOrder(t *testing.T) {
 	}
 	if secondRoster[0].ID != coordSelf.ID || secondRoster[2].ID != secondSelf.ID {
 		t.Fatalf("second newcomer order = %+v; want coordinator first and self last", secondRoster)
+	}
+	if secondSelf.JoinOrder != 3 || secondRoster[2].JoinOrder != 3 {
+		t.Fatalf("second newcomer JoinOrder = %d (roster=%d); want 3", secondSelf.JoinOrder, secondRoster[2].JoinOrder)
 	}
 
 	// Everyone converges on the same roster.
@@ -445,35 +446,57 @@ func TestJoinRoomTimesOutWithoutCoordinator(t *testing.T) {
 	}
 }
 
-// TestStalePeerListIsIgnored checks the term guard: an older roster cannot roll
-// the membership back.
+// TestStalePeerListIsIgnored checks the term and seq guards: an older roster
+// (either from an earlier term or a reordered message with an older/equal Seq
+// in the same term) cannot roll the membership back.
 func TestStalePeerListIsIgnored(t *testing.T) {
 	net, _, coordSelf := newTestRoom(t, "room-1")
 	m, self, _ := joinTestRoom(t, net, "room-1")
 	termBefore := currentTerm(m)
 
+	// 1. Stale term is ignored.
 	stale := protocol.NewControlMessage(protocol.MsgPeerList, "room-1", coordSelf.ID)
+	stale.Term = termBefore - 1
+	stale.Seq = 99
 	stale.Peers = []protocol.PeerInfo{coordSelf}
-	stale.Election = &protocol.ElectionInfo{CoordinatorID: coordSelf.ID, Term: termBefore - 1, Reason: "stale"}
 	m.handlePeerList(*stale)
 
 	if got := len(m.Peers()); got != 2 {
-		t.Fatalf("roster after the stale PEER_LIST = %d members; want 2", got)
+		t.Fatalf("roster after the stale-term PEER_LIST = %d members; want 2", got)
 	}
 	if got := currentTerm(m); got != termBefore {
-		t.Fatalf("term after the stale PEER_LIST = %d; want %d", got, termBefore)
+		t.Fatalf("term after the stale-term PEER_LIST = %d; want %d", got, termBefore)
 	}
 	if got := coordinatorID(m); got != coordSelf.ID {
-		t.Fatalf("coordinator after the stale PEER_LIST = %q; want %q", got, coordSelf.ID)
+		t.Fatalf("coordinator after the stale-term PEER_LIST = %q; want %q", got, coordSelf.ID)
 	}
 
-	// An update of the current term is still accepted. Without Seq two updates
-	// of the same term cannot be ordered; that needs the types.go change.
-	fresh := protocol.NewControlMessage(protocol.MsgPeerList, "room-1", coordSelf.ID)
-	fresh.Peers = []protocol.PeerInfo{coordSelf, self}
-	fresh.Election = &protocol.ElectionInfo{CoordinatorID: coordSelf.ID, Term: termBefore, Reason: "roster changed"}
-	m.handlePeerList(*fresh)
-	if got := len(m.Peers()); got != 2 {
-		t.Fatalf("roster after a current-term PEER_LIST = %d members; want 2", got)
+	// 2. Newer seq in the current term is accepted (and does not carry Election).
+	third := testPeer("peer-3")
+	third.JoinOrder = 3
+	newer := protocol.NewControlMessage(protocol.MsgPeerList, "room-1", coordSelf.ID)
+	newer.Term = termBefore
+	newer.Seq = 10
+	newer.Peers = []protocol.PeerInfo{coordSelf, self, third}
+	m.handlePeerList(*newer)
+	if got := len(m.Peers()); got != 3 {
+		t.Fatalf("roster after a newer-seq PEER_LIST = %d members; want 3", got)
+	}
+
+	// 3. Reordered (older or duplicate seq) message in the same term is ignored.
+	reordered := protocol.NewControlMessage(protocol.MsgPeerList, "room-1", coordSelf.ID)
+	reordered.Term = termBefore
+	reordered.Seq = 9
+	reordered.Peers = []protocol.PeerInfo{coordSelf, self}
+	m.handlePeerList(*reordered)
+	if got := len(m.Peers()); got != 3 {
+		t.Fatalf("roster after a reordered (older seq) PEER_LIST = %d members; want 3", got)
+	}
+
+	duplicate := *reordered
+	duplicate.Seq = 10
+	m.handlePeerList(duplicate)
+	if got := len(m.Peers()); got != 3 {
+		t.Fatalf("roster after a duplicate-seq PEER_LIST = %d members; want 3", got)
 	}
 }

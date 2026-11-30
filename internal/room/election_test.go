@@ -48,7 +48,7 @@ func TestSuccessorTakesOverAfterCoordinatorTimeout(t *testing.T) {
 
 	// Pretend the real coordinator is gone so this peer is the successor.
 	markOffline(t, m, coordSelf.ID)
-	addRosterPeer(t, m, "peer-early", base, base) // coordinator, silent at sweepAt
+	addRosterPeer(t, m, "peer-early", 1, base, base) // coordinator, silent at sweepAt
 	setCoordinator(t, m, "peer-early")
 
 	elections := collectElections(t, m)
@@ -91,8 +91,14 @@ func TestNonSuccessorLeavesTheTakeoverAlone(t *testing.T) {
 	net, _, coordSelf := newTestRoom(t, "room-1")
 	m, self, _ := joinTestRoom(t, net, "room-1")
 	markOffline(t, m, coordSelf.ID)
-	addRosterPeer(t, m, "peer-early", base, base)                   // coordinator, times out
-	addRosterPeer(t, m, "peer-mid", base.Add(time.Minute), sweepAt) // next in line
+	// Give self a later JoinOrder (3) so peer-mid (2) is the successor to peer-early (1).
+	m.mu.Lock()
+	self.JoinOrder = 3
+	m.self = self
+	m.peers[self.ID] = self
+	m.mu.Unlock()
+	addRosterPeer(t, m, "peer-early", 1, base, base)                   // coordinator, times out
+	addRosterPeer(t, m, "peer-mid", 2, base.Add(time.Minute), sweepAt) // next in line
 	setCoordinator(t, m, "peer-early")
 
 	baseTerm := currentTerm(m)
@@ -116,16 +122,23 @@ func TestSuccessorTieBreaksOnPeerID(t *testing.T) {
 	sameJoin := base.Add(time.Minute)
 
 	net, _, coordSelf := newTestRoom(t, "room-1")
-	m, _, _ := joinTestRoom(t, net, "room-1")
+	m, self, _ := joinTestRoom(t, net, "room-1")
 	markOffline(t, m, coordSelf.ID)
-	addRosterPeer(t, m, "peer-left", base, base) // coordinator
-	addRosterPeer(t, m, "peer-b", sameJoin, base.Add(time.Hour))
-	addRosterPeer(t, m, "peer-a", sameJoin, base.Add(time.Hour))
+	markOffline(t, m, self.ID)
+	addRosterPeer(t, m, "peer-left", 1, base, base) // coordinator
+	addRosterPeer(t, m, "peer-b", 2, sameJoin, base.Add(time.Hour))
+	addRosterPeer(t, m, "peer-a", 2, sameJoin, base.Add(time.Hour))
 	setCoordinator(t, m, "peer-left")
 
 	next, ok := m.successor()
 	if !ok || next.ID != "peer-a" {
 		t.Fatalf("successor() = %+v, %v; want peer-a (lower peer ID)", next, ok)
+	}
+
+	// A peer with JoinOrder == 0 (unknown) must sort after every assigned peer.
+	addRosterPeer(t, m, "peer-0", 0, base, base.Add(time.Hour))
+	if joinedBefore(protocol.PeerInfo{ID: "a", JoinOrder: 0}, protocol.PeerInfo{ID: "z", JoinOrder: 5}) {
+		t.Fatal("JoinOrder 0 sorted before an assigned JoinOrder")
 	}
 }
 
@@ -284,7 +297,7 @@ func TestElectionWhenRoomEmpties(t *testing.T) {
 	stop()
 
 	// The only other member is already offline.
-	addRosterPeer(t, m, "peer-gone", self.JoinedAt.Add(time.Second), self.JoinedAt.Add(time.Hour))
+	addRosterPeer(t, m, "peer-gone", 2, self.JoinedAt.Add(time.Second), self.JoinedAt.Add(time.Hour))
 	markOffline(t, m, "peer-gone")
 
 	if err := m.LeaveRoom(context.Background()); err != nil {

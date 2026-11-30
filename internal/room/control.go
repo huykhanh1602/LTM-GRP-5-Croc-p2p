@@ -41,6 +41,8 @@ func (m *Manager) handleMessage(msg protocol.ControlMessage) {
 		m.handleJoin(msg)
 	case protocol.MsgPeerList:
 		m.handlePeerList(msg)
+	case protocol.MsgFileAnnounce:
+		m.handleFileAnnounce(msg)
 	case protocol.MsgPing:
 		m.handlePing(msg)
 	case protocol.MsgPong:
@@ -53,6 +55,38 @@ func (m *Manager) handleMessage(msg protocol.ControlMessage) {
 		// Swarm metadata is application state: forward it to subscribers so the
 		// node integration can register files and peer bitfields.
 		m.publish(msg)
+	}
+}
+
+// handleFileAnnounce records an announced file in the local catalog and
+// notifies subscribers. The FileMeta payload is kept verbatim; duplicate files
+// (same ID or SHA256) are ignored so subscribers and the catalog never see
+// duplicates.
+func (m *Manager) handleFileAnnounce(msg protocol.ControlMessage) {
+	if msg.File == nil {
+		return
+	}
+	meta := *msg.File
+	if meta.ID == "" && meta.SHA256 == "" {
+		return
+	}
+
+	m.mu.Lock()
+	if m.roomID == "" || msg.RoomID != m.roomID {
+		m.mu.Unlock()
+		return
+	}
+	added, fileHandlers := m.recordFilesLocked(meta)
+	forward := len(added) > 0 && m.coordinatorID == m.self.ID && msg.SenderID != m.self.ID
+	m.mu.Unlock()
+
+	if len(added) == 0 {
+		return
+	}
+	notifyFileHandlers(added, fileHandlers)
+	m.publish(msg)
+	if forward {
+		m.broadcastExcept(msg, msg.SenderID)
 	}
 }
 
@@ -82,9 +116,13 @@ func (m *Manager) handleElection(msg protocol.ControlMessage) {
 		return
 	}
 
+	wasCoordinator := m.coordinatorID == m.self.ID
 	for id, peer := range m.peers {
 		peer.Coordinator = id == coordID
 		m.peers[id] = peer
+	}
+	if term > m.term {
+		m.seq = 0
 	}
 	m.term = term
 	m.coordinatorID = coordID
@@ -95,8 +133,16 @@ func (m *Manager) handleElection(msg protocol.ControlMessage) {
 		self.Coordinator = coordID == m.self.ID
 		m.self = self
 	}
-	becameCoordinator := coordID == m.self.ID
+	roomID, self := m.roomID, m.self
+	becameCoordinator := coordID == self.ID
 	m.mu.Unlock()
+
+	if wasCoordinator && !becameCoordinator {
+		_ = m.signaler.Leave(context.Background(), lobbyRoomID(roomID))
+	}
+	if becameCoordinator {
+		_ = joinWithRetry(context.Background(), m.signaler, lobbyRoomID(roomID), self, m.retryAttempts, m.retryBase, m.retryMax)
+	}
 
 	m.publish(msg)
 	if becameCoordinator {
@@ -113,7 +159,8 @@ func (m *Manager) handleLeave(msg protocol.ControlMessage) {
 		m.mu.Unlock()
 		return
 	}
-	if _, ok := m.peers[msg.SenderID]; !ok {
+	leftPeer, ok := m.peers[msg.SenderID]
+	if !ok {
 		m.mu.Unlock()
 		return
 	}
@@ -121,6 +168,8 @@ func (m *Manager) handleLeave(msg protocol.ControlMessage) {
 	isCoordinator := m.coordinatorID == m.self.ID
 	m.mu.Unlock()
 
+	m.publishPeerEvents(PeerEvent{Type: PeerEventLeft, Peer: leftPeer})
+	m.publish(msg)
 	if isCoordinator {
 		m.broadcastRoster("peer left")
 	}
@@ -195,14 +244,14 @@ func (m *Manager) handleJoin(msg protocol.ControlMessage) {
 	peer.Status = protocol.PeerOnline
 	peer.Coordinator = false
 	peer.LastSeen = now
-	// TEMPORARY priority assignment: the coordinator stamps the arrival time
-	// with its own clock, so the order never depends on the newcomer's clock.
-	// Once PeerInfo.JoinOrder exists this becomes a monotonic counter (the
-	// types.go proposal is waiting for approval).
-	peer.JoinedAt = m.stampArrivalLocked(now)
+	peer.JoinedAt = now
+	m.nextJoinOrder++
+	peer.JoinOrder = m.nextJoinOrder
 	m.peers[peer.ID] = peer
 	lobby := lobbyRoomID(m.roomID)
 	m.mu.Unlock()
+
+	m.publishPeerEvents(PeerEvent{Type: PeerEventJoined, Peer: peer})
 
 	// Reply while the newcomer is still standing in the waiting room.
 	if err := m.signaler.SendRoom(context.Background(), lobby, m.rosterMessage("join accepted")); err != nil {
@@ -213,93 +262,125 @@ func (m *Manager) handleJoin(msg protocol.ControlMessage) {
 	m.broadcastRosterExcept("roster changed", msg.Peer.ID)
 }
 
-// stampArrivalLocked hands out a strictly increasing arrival stamp. The
-// coordinator's clock has limited resolution, so two joins can land in the same
-// tick; bumping by a nanosecond keeps the priority order total and identical on
-// every peer.
-//
-// TEMPORARY: replaced by PeerInfo.JoinOrder (a monotonic counter) once the
-// types.go change is approved. Caller must hold m.mu.
-func (m *Manager) stampArrivalLocked(now time.Time) time.Time {
-	if !now.After(m.lastJoinAt) {
-		now = m.lastJoinAt.Add(time.Nanosecond)
-	}
-	m.lastJoinAt = now
-	return now
-}
-
-// handlePeerList adopts the coordinator's roster.
+// handlePeerList adopts the coordinator's roster and file catalog.
 func (m *Manager) handlePeerList(msg protocol.ControlMessage) {
-	if msg.Election == nil {
+	if msg.Term == 0 {
 		return
 	}
 
 	m.mu.Lock()
-	// TEMPORARY: the term rides in Election.Term until ControlMessage.Term and
-	// ControlMessage.Seq exist. Without Seq only whole-term regressions can be
-	// rejected; a reordered update of the same term is still accepted.
-	stale := m.roomID == "" || msg.RoomID != m.roomID || msg.Election.Term < m.term
+	stale := m.roomID == "" ||
+		msg.RoomID != m.roomID ||
+		msg.Term < m.term ||
+		(msg.Term == m.term && msg.Seq != 0 && msg.Seq <= m.seq)
+	var (
+		peerEvents   []PeerEvent
+		addedFiles   []protocol.FileMeta
+		fileHandlers []func(protocol.FileMeta)
+	)
 	if !stale {
-		m.applyRosterLocked(msg)
+		peerEvents, addedFiles, fileHandlers = m.applyRosterLocked(msg)
 	}
 	m.mu.Unlock()
 
 	if stale {
 		return
 	}
+	m.publishPeerEvents(peerEvents...)
+	notifyFileHandlers(addedFiles, fileHandlers)
 	m.publish(msg)
 }
 
-// applyRosterLocked replaces the roster with the coordinator's view. The caller
-// must hold m.mu.
-func (m *Manager) applyRosterLocked(msg protocol.ControlMessage) {
+// applyRosterLocked replaces the roster with the coordinator's view and merges
+// any announced files carried by PEER_LIST. The caller must hold m.mu.
+func (m *Manager) applyRosterLocked(msg protocol.ControlMessage) ([]PeerEvent, []protocol.FileMeta, []func(protocol.FileMeta)) {
+	oldPeers := m.peers
+	selfID := m.self.ID
+
 	roster := make(map[string]protocol.PeerInfo, len(msg.Peers)+1)
+	coordID := msg.SenderID
 	for _, peer := range msg.Peers {
 		roster[peer.ID] = peer
+		if peer.Coordinator {
+			coordID = peer.ID
+		}
 	}
-	if m.self.ID != "" {
-		if self, ok := roster[m.self.ID]; ok {
+	if selfID != "" {
+		if self, ok := roster[selfID]; ok {
 			m.self = self
 		} else {
 			// The coordinator answered before recording us; keep our own entry
 			// so we do not vanish from the roster.
-			roster[m.self.ID] = m.self
+			roster[selfID] = m.self
 		}
 	}
+
+	var peerEvents []PeerEvent
+	for _, peer := range msg.Peers {
+		if peer.ID == selfID {
+			continue
+		}
+		oldPeer, existed := oldPeers[peer.ID]
+		switch {
+		case !existed && peer.Status == protocol.PeerOffline:
+			peerEvents = append(peerEvents, PeerEvent{Type: PeerEventOffline, Peer: peer})
+		case !existed:
+			peerEvents = append(peerEvents, PeerEvent{Type: PeerEventJoined, Peer: peer})
+		case oldPeer.Status != protocol.PeerOffline && peer.Status == protocol.PeerOffline:
+			peerEvents = append(peerEvents, PeerEvent{Type: PeerEventOffline, Peer: peer})
+		case oldPeer.Status == protocol.PeerOffline && peer.Status != protocol.PeerOffline:
+			peerEvents = append(peerEvents, PeerEvent{Type: PeerEventJoined, Peer: peer})
+		}
+	}
+	for _, oldPeer := range snapshotPeers(oldPeers) {
+		if oldPeer.ID == selfID {
+			continue
+		}
+		if _, stillThere := roster[oldPeer.ID]; !stillThere {
+			peerEvents = append(peerEvents, PeerEvent{Type: PeerEventLeft, Peer: oldPeer})
+		}
+	}
+
 	m.peers = roster
-	m.term = msg.Election.Term
-	m.coordinatorID = msg.Election.CoordinatorID
-	if self, ok := m.peers[m.self.ID]; ok {
+	if msg.Term > m.term {
+		m.seq = msg.Seq
+	} else if msg.Seq > m.seq {
+		m.seq = msg.Seq
+	}
+	m.term = msg.Term
+	if coordID != "" {
+		m.coordinatorID = coordID
+	}
+	if self, ok := m.peers[selfID]; ok {
 		m.self = self
 	}
-	// Keep the arrival-stamp generator ahead of the adopted roster so a future
-	// newcomer cannot sort before an existing member.
+	// Keep the join-order counter ahead of the adopted roster so a future
+	// newcomer cannot sort before an existing member after a coordinator takeover.
 	for _, peer := range m.peers {
-		if peer.JoinedAt.After(m.lastJoinAt) {
-			m.lastJoinAt = peer.JoinedAt
+		if peer.JoinOrder > m.nextJoinOrder {
+			m.nextJoinOrder = peer.JoinOrder
 		}
 	}
+
+	addedFiles, fileHandlers := m.recordFilesLocked(msg.Files...)
+	return peerEvents, addedFiles, fileHandlers
 }
 
-// rosterMessage builds a PEER_LIST with the roster in priority order.
-//
-// TEMPORARY: the roster term rides in Election.Term because ControlMessage has
-// no Term/Seq field yet.
-func (m *Manager) rosterMessage(reason string) protocol.ControlMessage {
-	m.mu.RLock()
-	roomID, selfID, coordID, term := m.roomID, m.self.ID, m.coordinatorID, m.term
+// rosterMessage builds a PEER_LIST with the roster in priority order and the
+// full file catalog attached so newcomers and potential successors stay in sync.
+func (m *Manager) rosterMessage(_ string) protocol.ControlMessage {
+	m.mu.Lock()
+	m.seq++
+	roomID, selfID, term, seq := m.roomID, m.self.ID, m.term, m.seq
 	peers := snapshotPeers(m.peers)
-	m.mu.RUnlock()
+	files := m.snapshotFilesLocked()
+	m.mu.Unlock()
 
 	msg := protocol.NewControlMessage(protocol.MsgPeerList, roomID, selfID)
+	msg.Term = term
+	msg.Seq = seq
 	msg.Peers = peers
-	msg.Election = &protocol.ElectionInfo{
-		CoordinatorID: coordID,
-		Term:          term,
-		Reason:        reason,
-	}
-	// TODO(member-3): set ControlMessage.Seq here once it exists so a receiver
-	// can reject an older roster of the same term.
+	msg.Files = files
 	return *msg
 }
 
@@ -333,13 +414,18 @@ func (m *Manager) broadcastRosterExcept(reason, skip string) {
 
 // broadcast sends msg to every other member.
 func (m *Manager) broadcast(msg protocol.ControlMessage) {
+	m.broadcastExcept(msg, "")
+}
+
+// broadcastExcept sends msg to every other member except skip.
+func (m *Manager) broadcastExcept(msg protocol.ControlMessage, skip string) {
 	m.mu.RLock()
 	selfID := m.self.ID
 	peers := snapshotPeers(m.peers)
 	m.mu.RUnlock()
 
 	for _, peer := range peers {
-		if peer.ID == selfID {
+		if peer.ID == selfID || peer.ID == skip {
 			continue
 		}
 		if err := m.signaler.Send(context.Background(), peer.ID, msg); err != nil {
@@ -348,16 +434,19 @@ func (m *Manager) broadcast(msg protocol.ControlMessage) {
 	}
 }
 
-// markOffline flips a roster entry to offline.
+// markOffline flips a roster entry to offline and notifies peer subscribers.
 func (m *Manager) markOffline(peerID string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	peer, ok := m.peers[peerID]
 	if !ok || peer.Status == protocol.PeerOffline {
+		m.mu.Unlock()
 		return
 	}
 	peer.Status = protocol.PeerOffline
 	m.peers[peerID] = peer
+	m.mu.Unlock()
+
+	m.publishPeerEvents(PeerEvent{Type: PeerEventOffline, Peer: peer})
 }
 
 // waitForPeerList blocks until the coordinator answers the JOIN.
