@@ -135,7 +135,7 @@ croc-p2p/
 
 ```bash
 # 1. Clone
-git clone https://github.com/huykhanh2141/croc-p2p.git
+git clone https://github.com/huykhanh1602/croc-p2p.git
 cd croc-p2p
 
 # 2. Tải phụ thuộc
@@ -231,7 +231,7 @@ interface.
 
 ## 8. Trạng thái hiện tại (scaffolding)
 
-- [x] Khởi tạo Go module `github.com/huykhanh2141/croc-p2p`.
+- [x] Khởi tạo Go module `github.com/huykhanh1602/croc-p2p`.
 - [x] Định nghĩa đầy đủ bản tin JSON và 4 interface dùng chung.
 - [x] Khung 4 module với `TODO` rõ ràng cho từng thành viên.
 - [x] CLI cơ bản: `create`, `join`, `share`, `get`.
