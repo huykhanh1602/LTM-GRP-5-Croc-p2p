@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -21,6 +22,16 @@ func (s *slowSignaler) Send(ctx context.Context, to string, msg protocol.Control
 		time.Sleep(s.delay)
 	}
 	return s.Signaler.Send(ctx, to, msg)
+}
+
+// OpenStream and AcceptStream forward the optional StreamSignaler capability to
+// the wrapped signaler so the PAKE handshake still runs through this decorator.
+func (s *slowSignaler) OpenStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
+	return s.Signaler.(StreamSignaler).OpenStream(ctx, roomID)
+}
+
+func (s *slowSignaler) AcceptStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
+	return s.Signaler.(StreamSignaler).AcceptStream(ctx, roomID)
 }
 
 // TestHeartbeatMeasuresRoundTrip checks that PING/PONG produces a real RTT and

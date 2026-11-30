@@ -286,7 +286,10 @@ func confirmKey(conn io.ReadWriteCloser, key []byte, roomID string, role protoco
 		}
 		got, err := readPAKEFrame(conn)
 		if err != nil {
-			return fmt.Errorf("security: receive key confirmation: %w", err)
+			// A wrong password makes the responder fail before it replies; a
+			// closed stream or truncated frame here therefore means the peer
+			// could not confirm the key.
+			return fmt.Errorf("security: receive key confirmation: %v: %w", err, protocol.ErrUnauthorized)
 		}
 		if !hmac.Equal(got, remoteTag) {
 			return fmt.Errorf("security: peer derived a different key: %w", protocol.ErrUnauthorized)
@@ -296,7 +299,7 @@ func confirmKey(conn io.ReadWriteCloser, key []byte, roomID string, role protoco
 
 	got, err := readPAKEFrame(conn)
 	if err != nil {
-		return fmt.Errorf("security: receive key confirmation: %w", err)
+		return fmt.Errorf("security: receive key confirmation: %v: %w", err, protocol.ErrUnauthorized)
 	}
 	if !hmac.Equal(got, remoteTag) {
 		return fmt.Errorf("security: peer derived a different key: %w", protocol.ErrUnauthorized)

@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
@@ -24,8 +25,9 @@ const (
 // room naming and the "who dials whom" rules have to be agreed with Khanh.
 type LocalNetwork struct {
 	mu        sync.Mutex
-	rooms     map[string][]string       // room name -> member peer IDs (max 2)
-	signalers map[string]*localSignaler // peer ID -> signaller
+	rooms     map[string][]string                // room name -> member peer IDs (max 2)
+	signalers map[string]*localSignaler          // peer ID -> signaller
+	streams   map[string]chan io.ReadWriteCloser // room name -> pending duplex streams
 	reserved  int
 }
 
@@ -80,6 +82,99 @@ func (n *LocalNetwork) removeMemberLocked(roomID, id string) {
 		return
 	}
 	n.rooms[roomID] = members
+}
+
+// acceptStreamLocked returns the hand-off channel for raw streams opened in
+// roomID. Callers must hold n.mu. The channel is intentionally unbuffered: an
+// opener must wait until a real acceptor is reading, so a room with no manager
+// on the other side (like the silent-peer test) fails on the context deadline
+// instead of silently queueing a stream nobody will read.
+func (n *LocalNetwork) acceptStreamLocked(roomID string) chan io.ReadWriteCloser {
+	if n.streams == nil {
+		n.streams = make(map[string]chan io.ReadWriteCloser)
+	}
+	ch, ok := n.streams[roomID]
+	if !ok {
+		ch = make(chan io.ReadWriteCloser)
+		n.streams[roomID] = ch
+	}
+	return ch
+}
+
+// OpenStream pairs the caller with the other member of roomID and returns a
+// full-duplex in-memory stream. It blocks until the peer accepts or ctx ends.
+func (s *localSignaler) OpenStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.net.mu.Lock()
+	members := s.net.rooms[roomID]
+	selfID := s.selfID
+	other := ""
+	for _, id := range members {
+		if id != selfID {
+			other = id
+			break
+		}
+	}
+	if other == "" {
+		s.net.mu.Unlock()
+		return nil, fmt.Errorf("room: no peer to handshake with in %q: %w", roomID, protocol.ErrPeerOffline)
+	}
+	handoff := s.net.acceptStreamLocked(roomID)
+	s.net.mu.Unlock()
+
+	local, remote := newLocalStreamPair()
+	select {
+	case handoff <- remote:
+		return local, nil
+	case <-ctx.Done():
+		_ = local.Close()
+		_ = remote.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// AcceptStream waits for an inbound raw stream from the other member of roomID.
+func (s *localSignaler) AcceptStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
+	s.net.mu.Lock()
+	handoff := s.net.acceptStreamLocked(roomID)
+	s.net.mu.Unlock()
+
+	select {
+	case stream := <-handoff:
+		return stream, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// newLocalStreamPair returns two ends of a full-duplex in-memory byte stream.
+func newLocalStreamPair() (io.ReadWriteCloser, io.ReadWriteCloser) {
+	ar, aw := io.Pipe()
+	br, bw := io.Pipe()
+	a := &localStream{reader: ar, writer: bw}
+	b := &localStream{reader: br, writer: aw}
+	return a, b
+}
+
+// localStream combines two io.Pipe halves into one duplex ReadWriteCloser.
+type localStream struct {
+	reader *io.PipeReader
+	writer *io.PipeWriter
+	once   sync.Once
+}
+
+func (l *localStream) Read(p []byte) (int, error)  { return l.reader.Read(p) }
+func (l *localStream) Write(p []byte) (int, error) { return l.writer.Write(p) }
+
+func (l *localStream) Close() error {
+	l.once.Do(func() {
+		_ = l.reader.Close()
+		_ = l.writer.Close()
+	})
+	return nil
 }
 
 // localSignaler implements Signaler on top of a LocalNetwork.

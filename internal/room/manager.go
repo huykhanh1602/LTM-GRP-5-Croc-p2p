@@ -10,13 +10,16 @@ package room
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/security"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
@@ -35,6 +38,14 @@ type Manager struct {
 	// signaler carries the control messages. Manager never dials anything
 	// directly, which keeps the roster/election logic testable.
 	signaler Signaler
+	// security holds the PAKE provider and the AES-256 room key shared by every
+	// member. It is installed by CreateRoom (coordinator) or by the PAKE
+	// handshake in JoinRoom (newcomer), and handed to the data plane so every
+	// PeerConn is encrypted end to end.
+	security *security.PAKESecurityProvider
+	// secret is the shared room secret used to answer PAKE handshakes while this
+	// peer acts as coordinator.
+	secret string
 
 	mu            sync.RWMutex
 	roomID        string
@@ -113,8 +124,23 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	if roomID == "" {
 		return protocol.PeerInfo{}, fmt.Errorf("room: room id is required: %w", protocol.ErrInvalidMessage)
 	}
+	if secret == "" {
+		return protocol.PeerInfo{}, fmt.Errorf("room: room secret is required: %w", protocol.ErrUnauthorized)
+	}
 	if err := ctx.Err(); err != nil {
 		return protocol.PeerInfo{}, err
+	}
+
+	// The coordinator owns the room key. It is generated once and handed to
+	// every newcomer over a PAKE-secured session, so the whole room shares a
+	// single AES-256-GCM key for the control and data planes.
+	provider := security.NewPAKESecurityProvider()
+	roomKey := make([]byte, protocol.RoomKeySize)
+	if _, err := rand.Read(roomKey); err != nil {
+		return protocol.PeerInfo{}, fmt.Errorf("room: generate room key: %w", err)
+	}
+	if err := provider.SetRoomKey(roomKey); err != nil {
+		return protocol.PeerInfo{}, fmt.Errorf("room: install room key: %w", err)
 	}
 
 	self := newSelfPeer(true)
@@ -130,11 +156,9 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	m.term++
 	m.peers = map[string]protocol.PeerInfo{self.ID: self}
 	m.lastJoinAt = self.JoinedAt
+	m.secret = secret
+	m.security = provider
 	m.mu.Unlock()
-
-	// TODO(member-3): authenticate the room with the PAKE-derived key before
-	// accepting any control message (Hoang, internal/security).
-	_ = secret
 
 	m.startLoops(ctx)
 	return self, nil
@@ -184,6 +208,14 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 	// Whatever happens next, the slot must be free for the next newcomer.
 	defer func() { _ = m.signaler.Leave(context.Background(), lobby) }()
 
+	// Authenticate before the coordinator will accept JOIN. The PAKE exchange
+	// runs in the waiting room; on success the coordinator hands us the room
+	// key over the freshly authenticated session. A wrong password, or a peer
+	// that never answers, fails here and the deferred Leave frees the slot.
+	if err := m.lobbyHandshake(ctx, roomID, secret); err != nil {
+		return protocol.PeerInfo{}, nil, err
+	}
+
 	join := protocol.NewControlMessage(protocol.MsgJoin, roomID, self.ID)
 	join.Peer = &self
 	if err := m.signaler.SendRoom(ctx, lobby, *join); err != nil {
@@ -201,9 +233,6 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 	m.applyRosterLocked(list)
 	joined, roster := m.self, snapshotPeers(m.peers)
 	m.mu.Unlock()
-
-	// TODO(member-3): run the PAKE handshake (Hoang) before trusting the roster.
-	_ = secret
 
 	m.startLoops(ctx)
 	return joined, roster, nil
@@ -291,7 +320,8 @@ func (m *Manager) Coordinator() (protocol.PeerInfo, bool) {
 	return peer, ok && m.coordinatorID != ""
 }
 
-// AnnounceFile broadcasts a FILE_ANNOUNCE envelope.
+// AnnounceFile broadcasts a FILE_ANNOUNCE envelope to every member and to
+// local subscribers. It is how a sharer tells the swarm which chunks exist.
 func (m *Manager) AnnounceFile(ctx context.Context, meta protocol.FileMeta) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -303,15 +333,19 @@ func (m *Manager) AnnounceFile(ctx context.Context, meta protocol.FileMeta) erro
 	m.mu.RLock()
 	roomID, selfID := m.roomID, m.self.ID
 	m.mu.RUnlock()
+	if roomID == "" || selfID == "" {
+		return fmt.Errorf("room: announce file before joining a room: %w", protocol.ErrInvalidMessage)
+	}
 
 	msg := protocol.NewControlMessage(protocol.MsgFileAnnounce, roomID, selfID)
 	msg.File = &meta
-	// TODO(member-3): send over the relay and await coordinator acknowledgement.
+	m.broadcast(*msg)
 	m.publish(*msg)
 	return nil
 }
 
-// PublishBitfield broadcasts a BITFIELD_UPDATE envelope.
+// PublishBitfield broadcasts a BITFIELD_UPDATE envelope so the swarm learns
+// which chunks this peer can serve.
 func (m *Manager) PublishBitfield(ctx context.Context, update protocol.BitfieldUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -323,14 +357,32 @@ func (m *Manager) PublishBitfield(ctx context.Context, update protocol.BitfieldU
 	m.mu.RLock()
 	roomID, selfID := m.roomID, m.self.ID
 	m.mu.RUnlock()
+	if roomID == "" || selfID == "" {
+		return fmt.Errorf("room: bitfield update before joining a room: %w", protocol.ErrInvalidMessage)
+	}
 	if update.PeerID == "" {
 		update.PeerID = selfID
 	}
 
 	msg := protocol.NewControlMessage(protocol.MsgBitfieldUpdate, roomID, selfID)
 	msg.Bitfield = &update
+	m.broadcast(*msg)
 	m.publish(*msg)
 	return nil
+}
+
+// SetLiveness overrides the heartbeat interval and peer timeout. It must be
+// called before CreateRoom/JoinRoom because the heartbeat loop snapshots the
+// interval when it starts.
+func (m *Manager) SetLiveness(interval, timeout time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if interval > 0 {
+		m.heartbeatInterval = interval
+	}
+	if timeout > 0 {
+		m.peerTimeout = timeout
+	}
 }
 
 // Heartbeat refreshes liveness for peerID.
@@ -444,7 +496,7 @@ func (m *Manager) startLoops(ctx context.Context) {
 	m.cancel = cancel
 	m.mu.Unlock()
 
-	m.wg.Add(2)
+	m.wg.Add(3)
 	go func() {
 		defer m.wg.Done()
 		m.recvLoop(loopCtx)
@@ -452,6 +504,10 @@ func (m *Manager) startLoops(ctx context.Context) {
 	go func() {
 		defer m.wg.Done()
 		m.heartbeatLoop(loopCtx)
+	}()
+	go func() {
+		defer m.wg.Done()
+		m.lobbyAcceptorLoop(loopCtx)
 	}()
 }
 
@@ -716,4 +772,211 @@ func newPeerID() string {
 		return fmt.Sprintf("peer-%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(buf)
+}
+
+// lobbyHandshakeTimeout bounds the coordinator side of a waiting-room PAKE
+// exchange so a half-open stream cannot pin a responder goroutine forever.
+const lobbyHandshakeTimeout = 15 * time.Second
+
+// maxRoomKeyFrame caps the framed, session-encrypted room-key message.
+const maxRoomKeyFrame = 4096
+
+// SecurityProvider returns the room's PAKE provider. It is nil until the peer
+// has created or joined a room. The data plane installs it on Transport.Security
+// so every PeerConn is AES-256-GCM protected with the shared room key.
+func (m *Manager) SecurityProvider() protocol.SecurityProvider {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.security == nil {
+		return nil
+	}
+	return m.security
+}
+
+// lobbyHandshake runs the PAKE exchange as the initiator and downloads the room
+// key from the coordinator. It must be called while this peer stands in the
+// waiting room. A wrong secret yields a wrapped protocol.ErrUnauthorized; a
+// silent peer yields a wrapped protocol.ErrPeerOffline.
+func (m *Manager) lobbyHandshake(ctx context.Context, roomID, secret string) error {
+	streams, ok := m.signaler.(StreamSignaler)
+	if !ok {
+		return fmt.Errorf("room: signaler cannot carry a PAKE handshake: %w", protocol.ErrNotImplemented)
+	}
+	if secret == "" {
+		return fmt.Errorf("room: room secret is required: %w", protocol.ErrUnauthorized)
+	}
+
+	hctx, cancel := context.WithTimeout(ctx, m.joinTimeout)
+	defer cancel()
+
+	stream, err := streams.OpenStream(hctx, lobbyRoomID(roomID))
+	if err != nil {
+		return fmt.Errorf("room: open PAKE stream: %v: %w", err, protocol.ErrPeerOffline)
+	}
+	defer stream.Close()
+
+	done := make(chan handshakeOutcome, 1)
+	go func() {
+		provider, err := initiatePAKE(hctx, stream, secret, roomID)
+		done <- handshakeOutcome{provider: provider, err: err}
+	}()
+
+	select {
+	case <-hctx.Done():
+		_ = stream.Close()
+		return fmt.Errorf("room: PAKE handshake timed out: %v: %w", hctx.Err(), protocol.ErrPeerOffline)
+	case out := <-done:
+		if out.err != nil {
+			return fmt.Errorf("room: PAKE authentication failed: %v: %w", out.err, protocol.ErrUnauthorized)
+		}
+		m.mu.Lock()
+		m.security = out.provider
+		m.secret = secret
+		m.mu.Unlock()
+		return nil
+	}
+}
+
+// handshakeOutcome carries the result of the initiator-side PAKE exchange.
+type handshakeOutcome struct {
+	provider *security.PAKESecurityProvider
+	err      error
+}
+
+// initiatePAKE performs the initiator half of the handshake and installs the
+// room key that the coordinator sends over the authenticated session.
+func initiatePAKE(ctx context.Context, stream io.ReadWriteCloser, secret, roomID string) (*security.PAKESecurityProvider, error) {
+	session := security.NewPAKESecurityProvider()
+	if _, err := session.Handshake(ctx, stream, secret, roomID, protocol.HandshakeInitiator); err != nil {
+		return nil, err
+	}
+	sealed, err := readRoomKeyFrame(stream)
+	if err != nil {
+		return nil, fmt.Errorf("receive room key: %w", err)
+	}
+	roomKey, err := session.Decrypt(sealed)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt room key: %w", err)
+	}
+	provider := security.NewPAKESecurityProvider()
+	if err := provider.SetRoomKey(roomKey); err != nil {
+		return nil, fmt.Errorf("install room key: %w", err)
+	}
+	return provider, nil
+}
+
+// lobbyAcceptorLoop answers inbound PAKE handshakes while this peer is the
+// coordinator. It stops as soon as the peer is no longer a coordinator or the
+// manager shuts down.
+func (m *Manager) lobbyAcceptorLoop(ctx context.Context) {
+	streams, ok := m.signaler.(StreamSignaler)
+	if !ok {
+		return
+	}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		m.mu.RLock()
+		roomID := m.roomID
+		coordinator := m.self.ID != "" && m.coordinatorID == m.self.ID
+		m.mu.RUnlock()
+		if !coordinator || roomID == "" {
+			return
+		}
+
+		stream, err := streams.AcceptStream(ctx, lobbyRoomID(roomID))
+		if err != nil {
+			return
+		}
+		go m.runLobbyResponder(ctx, stream)
+	}
+}
+
+// runLobbyResponder performs the responder half of the PAKE exchange and sends
+// the room key once the session is authenticated.
+func (m *Manager) runLobbyResponder(ctx context.Context, stream io.ReadWriteCloser) {
+	defer stream.Close()
+
+	m.mu.RLock()
+	provider := m.security
+	secret, roomID := m.secret, m.roomID
+	m.mu.RUnlock()
+	if provider == nil || secret == "" || roomID == "" {
+		return
+	}
+
+	hctx, cancel := context.WithTimeout(ctx, lobbyHandshakeTimeout)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- respondPAKE(hctx, stream, secret, roomID, provider)
+	}()
+
+	select {
+	case <-hctx.Done():
+		// Closing the stream unblocks a responder stuck on a dead peer.
+		_ = stream.Close()
+	case <-done:
+	}
+}
+
+// respondPAKE runs the responder half and ships the room key, encrypted with the
+// PAKE session key, over the same stream.
+func respondPAKE(ctx context.Context, stream io.ReadWriteCloser, secret, roomID string, provider *security.PAKESecurityProvider) error {
+	session := security.NewPAKESecurityProvider()
+	if _, err := session.Handshake(ctx, stream, secret, roomID, protocol.HandshakeResponder); err != nil {
+		return err
+	}
+	sealed, err := session.Encrypt(provider.RoomKey())
+	if err != nil {
+		return err
+	}
+	return writeRoomKeyFrame(stream, sealed)
+}
+
+// readRoomKeyFrame reads one length-prefixed, session-encrypted room-key blob.
+func readRoomKeyFrame(r io.Reader) ([]byte, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || size > maxRoomKeyFrame {
+		return nil, fmt.Errorf("invalid room-key frame size %d: %w", size, protocol.ErrInvalidMessage)
+	}
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// writeRoomKeyFrame writes one length-prefixed, session-encrypted room-key blob.
+func writeRoomKeyFrame(w io.Writer, data []byte) error {
+	if len(data) == 0 || len(data) > maxRoomKeyFrame {
+		return fmt.Errorf("invalid room-key frame size %d: %w", len(data), protocol.ErrInvalidMessage)
+	}
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(data)))
+	if err := writeAll(w, header[:]); err != nil {
+		return err
+	}
+	return writeAll(w, data)
+}
+
+// writeAll writes every byte, retrying short writes.
+func writeAll(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
 }

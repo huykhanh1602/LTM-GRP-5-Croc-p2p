@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"time"
 
@@ -47,6 +48,20 @@ type Signaler interface {
 	Recv() <-chan protocol.ControlMessage
 	// Close releases every connection. It must be safe to call twice.
 	Close() error
+}
+
+// StreamSignaler is implemented by Signalers that can expose a raw, full-duplex
+// byte stream to the other member of a signalling room. Manager uses it to run
+// the PAKE handshake inside the waiting room before it trusts JOIN/PEER_LIST.
+// The stream is independent of the ControlMessage channel: it carries the PAKE
+// frames and, once the exchange succeeds, the room key.
+type StreamSignaler interface {
+	// OpenStream connects to the other member of roomID and returns the local
+	// end of the raw duplex stream (the PAKE initiator side).
+	OpenStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error)
+	// AcceptStream waits for an inbound raw duplex stream from the other member
+	// of roomID (the PAKE responder side).
+	AcceptStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error)
 }
 
 // joinWithRetry joins the waiting room, retrying with a short random backoff

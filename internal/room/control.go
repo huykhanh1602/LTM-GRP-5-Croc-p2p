@@ -49,6 +49,10 @@ func (m *Manager) handleMessage(msg protocol.ControlMessage) {
 		m.handleElection(msg)
 	case protocol.MsgLeave:
 		m.handleLeave(msg)
+	case protocol.MsgFileAnnounce, protocol.MsgBitfieldUpdate:
+		// Swarm metadata is application state: forward it to subscribers so the
+		// node integration can register files and peer bitfields.
+		m.publish(msg)
 	}
 }
 
