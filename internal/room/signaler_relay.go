@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/security"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 	"github.com/schollz/croc/v10/src/comm"
 )
@@ -65,7 +65,16 @@ func (c *commFrameConn) Send(payload []byte) error {
 }
 
 func (c *commFrameConn) Receive() ([]byte, error) {
-	return c.c.Receive()
+	for {
+		frame, err := c.c.Receive()
+		if err != nil {
+			return nil, err
+		}
+		if len(frame) == 0 || isKeepaliveFrame(frame) {
+			continue
+		}
+		return frame, nil
+	}
 }
 
 func (c *commFrameConn) Close() error {
@@ -82,12 +91,7 @@ func LobbyRoomName(roomID string) string {
 // PairRoomName returns the deterministic 2-peer relay sub-room shared by peerA
 // and peerB inside roomID: "<roomID>#<min(idA,idB)>-<max(idA,idB)>".
 func PairRoomName(roomID, peerA, peerB string) string {
-	base := baseRoomName(roomID)
-	small, large := peerA, peerB
-	if large < small {
-		small, large = large, small
-	}
-	return fmt.Sprintf("%s#%s-%s", base, small, large)
+	return pairRoomID(baseRoomName(roomID), peerA, peerB)
 }
 
 func baseRoomName(roomID string) string {
@@ -129,15 +133,10 @@ func classifyRelayError(roomName string, err error) error {
 	}
 }
 
-// Control-plane frames on the croc relay are tagged and length-prefixed. The
-// first byte tells the receiver whether the JSON envelope is sealed with the
-// room key:
-//
-//   - lobby frames (roomID#lobby) are always plaintext: they carry the PAKE
-//     handshake and the JOIN that happens before a room key exists.
-//   - pair-room frames (roomID#idA-idB) are sealed with the room's
-//     SecurityProvider once a RoomKey is installed, so any observer (including
-//     the relay itself) only sees ciphertext.
+// Control-plane frames on the croc relay are tagged and length-prefixed. Before
+// a peer completes PAKE, its lobby frames may be plaintext; once the room key is
+// installed, both lobby and pair-room control frames are encrypted. PAKE itself
+// travels on the separate #pake byte stream.
 const (
 	// controlFramePlain marks a JSON envelope that was not encrypted.
 	controlFramePlain byte = 0x00
@@ -151,11 +150,11 @@ const (
 // pairRoomID builds the deterministic two-peer relay room name shared by both
 // members: "<roomID>#<minID>-<maxID>".
 func pairRoomID(roomID, a, b string) string {
-	small, large := a, b
-	if large < small {
-		small, large = large, small
+	name, _, err := security.PairRoom(roomID, a, b)
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf("%s#%s-%s", roomID, small, large)
+	return name
 }
 
 // isPairRoom reports whether roomID is a coordinator pair channel
@@ -183,57 +182,29 @@ func pakeStreamRoomID(roomID string) string {
 	return baseRoomName(roomID) + "#pake"
 }
 
-// marshalControlFrame serializes msg into a tagged, optionally encrypted frame.
-// Encryption is applied only for pair channels once a room key exists; lobby and
-// handshake traffic stays readable.
+// marshalControlFrame delegates the tagged frame format to security. Once PAKE
+// installs a room key, both lobby and pair-room control messages are encrypted.
 func marshalControlFrame(msg protocol.ControlMessage, sec protocol.SecurityProvider, roomID string) ([]byte, error) {
-	payload, err := json.Marshal(msg)
-	if err != nil {
-		return nil, fmt.Errorf("room: marshal control frame: %w", err)
+	if isPairRoom(roomID) && (sec == nil || sec.Fingerprint() == "") {
+		return nil, fmt.Errorf("room: pair control frame for %q requires an authenticated key: %w", roomID, protocol.ErrUnauthorized)
 	}
-
-	if sec != nil && sec.Fingerprint() != "" && isPairRoom(roomID) {
-		sealed, err := sec.Encrypt(payload)
-		if err != nil {
-			return nil, fmt.Errorf("room: encrypt control frame for %q: %w", roomID, err)
-		}
-		return append([]byte{controlFrameEncrypted}, sealed...), nil
-	}
-
-	frame := make([]byte, 0, len(payload)+1)
-	frame = append(frame, controlFramePlain)
-	frame = append(frame, payload...)
-	return frame, nil
+	return security.MarshalControlFrame(usableSecurityProvider(sec), msg)
 }
 
-// unmarshalControlFrame decodes a frame produced by marshalControlFrame.
+// unmarshalControlFrame delegates decoding and rejects plaintext downgrade
+// frames once this peer has installed the room key.
 func unmarshalControlFrame(frame []byte, sec protocol.SecurityProvider, roomID string) (protocol.ControlMessage, error) {
-	if len(frame) < 1 {
-		return protocol.ControlMessage{}, fmt.Errorf("room: empty control frame: %w", protocol.ErrInvalidMessage)
+	if isPairRoom(roomID) && (sec == nil || sec.Fingerprint() == "") {
+		return protocol.ControlMessage{}, fmt.Errorf("room: pair control frame for %q has no authenticated key: %w", roomID, protocol.ErrUnauthorized)
 	}
+	return security.UnmarshalControlFrame(usableSecurityProvider(sec), frame)
+}
 
-	payload := frame[1:]
-	switch frame[0] {
-	case controlFramePlain:
-		// Nothing to do.
-	case controlFrameEncrypted:
-		if sec == nil {
-			return protocol.ControlMessage{}, fmt.Errorf("room: encrypted control frame but no security provider for %q: %w", roomID, protocol.ErrUnauthorized)
-		}
-		plaintext, err := sec.Decrypt(payload)
-		if err != nil {
-			return protocol.ControlMessage{}, fmt.Errorf("room: decrypt control frame for %q: %w", roomID, err)
-		}
-		payload = plaintext
-	default:
-		return protocol.ControlMessage{}, fmt.Errorf("room: unknown control frame tag 0x%02x: %w", frame[0], protocol.ErrInvalidMessage)
+func usableSecurityProvider(sec protocol.SecurityProvider) protocol.SecurityProvider {
+	if sec == nil || sec.Fingerprint() == "" {
+		return nil
 	}
-
-	var msg protocol.ControlMessage
-	if err := json.Unmarshal(payload, &msg); err != nil {
-		return protocol.ControlMessage{}, fmt.Errorf("room: decode control frame: %w", err)
-	}
-	return msg, nil
+	return sec
 }
 
 // writeControlFrame writes one tagged control frame with a 4-byte big-endian
@@ -337,8 +308,8 @@ func (s *relaySignaler) SetRetryPolicy(attempts int, base, max time.Duration) {
 	s.retryMax = max
 }
 
-// SetSecurityProvider installs the room key used to seal pair-room control
-// frames. Manager calls this once the PAKE handshake has produced the key.
+// SetSecurityProvider installs the room key used to seal control frames.
+// Manager calls this after CreateRoom or a successful PAKE handshake.
 func (s *relaySignaler) SetSecurityProvider(sec protocol.SecurityProvider) {
 	s.mu.Lock()
 	s.sec = sec
@@ -351,8 +322,8 @@ func (s *relaySignaler) securityProvider() protocol.SecurityProvider {
 	return s.sec
 }
 
-// Join enters a relay room (defaults to "<roomID>#lobby" when roomID has no
-// '#' suffix) as self. Note: JOIN chưa xác thực (TODO Hoang, internal/security).
+// Join opens a relay room (defaults to "<roomID>#lobby" when roomID has no
+// '#' suffix) for self. The Manager authenticates JOIN with PAKE before sending it.
 func (s *relaySignaler) Join(ctx context.Context, roomID string, self protocol.PeerInfo) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -704,8 +675,8 @@ func (s *relaySignaler) recvControl(conn FrameConn, roomName string) (protocol.C
 	}
 }
 
-// OpenStream dials the dedicated PAKE stream room and returns the initiator's
-// end of the raw duplex byte stream.
+// OpenStream dials the dedicated PAKE stream room and returns the joining
+// peer's end. The manager assigns this peer the PAKE responder role.
 func (s *relaySignaler) OpenStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -718,8 +689,8 @@ func (s *relaySignaler) OpenStream(ctx context.Context, roomID string) (io.ReadW
 	return newFrameStream(conn), nil
 }
 
-// AcceptStream dials the dedicated PAKE stream room as the responder and waits
-// for the initiator's first frame before returning, so the coordinator's accept
+// AcceptStream dials the dedicated PAKE stream room and waits for the joining
+// peer's first frame before returning. The coordinator is PAKE initiator; this
 // loop is only unblocked by a real peer (not by its own empty dial).
 func (s *relaySignaler) AcceptStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -892,7 +863,7 @@ func (s *frameStream) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if len(msg) == 0 {
+		if len(msg) == 0 || isKeepaliveFrame(msg) {
 			continue
 		}
 		s.buf = append(s.buf, msg...)
@@ -912,7 +883,7 @@ func (s *frameStream) prime() error {
 		if err != nil {
 			return err
 		}
-		if len(msg) > 0 {
+		if len(msg) > 0 && !isKeepaliveFrame(msg) {
 			s.buf = append(s.buf, msg...)
 		}
 	}

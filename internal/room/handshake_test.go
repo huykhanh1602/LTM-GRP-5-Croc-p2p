@@ -61,9 +61,10 @@ func TestJoinRoomRejectsWrongSecret(t *testing.T) {
 	}
 }
 
-// TestLobbyControlFramesStayPlaintextUntilAuthenticated checks the frame codec
-// rule from requirement 1: lobby traffic is never sealed, so a peer that has no
-// room key yet can always decode it.
+// TestLobbyControlFramesStayPlaintextUntilAuthenticated checks that pre-PAKE
+// lobby traffic is explicitly tagged plaintext while no room key is installed.
+// Once the provider has a key, the codec encrypts lobby frames and rejects
+// plaintext downgrade frames.
 func TestLobbyControlFramesStayPlaintextUntilAuthenticated(t *testing.T) {
 	msg := *protocol.NewControlMessage(protocol.MsgJoin, "room-1", "peer-a")
 	msg.Peer = &protocol.PeerInfo{ID: "peer-a", Name: "peer-a"}

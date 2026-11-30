@@ -65,14 +65,15 @@ func (p *PAKESecurityProvider) Handshake(ctx context.Context, conn io.ReadWriteC
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 
 	stopDeadline := applyContextDeadline(ctx, conn)
 	defer stopDeadline()
 	p.clearRoomKey()
 
-	// The room ID is pair-scoped under the selected full-mesh design. Binding it
-	// as a PAKE identity prevents a successful exchange from being reused in a
-	// different room. The library's role values are 0 (A) and 1 (B).
+	// Bind the exchange to its exact lobby or pair-room name so a PAKE exchange
+	// cannot be replayed into another channel. Library roles are 0 (A) and 1 (B).
 	roleID := int(role)
 	pakeState, err := pake.InitCurveWithIdentities(
 		[]byte(secret), roleID, paKECurve,
@@ -316,23 +317,28 @@ func keyConfirmation(key []byte, roomID, role string) []byte {
 	return mac.Sum(nil)
 }
 
-// net.Conn supports deadlines; generic in-memory/test streams may not. The
-// deadline callback makes a blocked network handshake return on cancellation.
+// Apply the context deadline when supported. For a generic ReadWriteCloser,
+// close the handshake stream on cancellation to unblock a pending read.
 func applyContextDeadline(ctx context.Context, conn io.ReadWriteCloser) func() {
 	setDeadline, ok := conn.(interface{ SetDeadline(time.Time) error })
-	if !ok {
-		return func() {}
-	}
-	deadline := time.Now().Add(handshakeTimeout)
-	if ctxDeadline, exists := ctx.Deadline(); exists {
-		if ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
+	if ok {
+		if deadline, exists := ctx.Deadline(); exists {
+			_ = setDeadline.SetDeadline(deadline)
 		}
 	}
-	_ = setDeadline.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = setDeadline.SetDeadline(time.Now()) })
+	stop := context.AfterFunc(ctx, func() {
+		if ok {
+			_ = setDeadline.SetDeadline(time.Now())
+		} else {
+			// A generic ReadWriteCloser has no way to interrupt a blocked Read.
+			// Once cancelled, a PAKE stream is unusable, so close it to unblock IO.
+			_ = conn.Close()
+		}
+	})
 	return func() {
 		stop()
-		_ = setDeadline.SetDeadline(time.Time{})
+		if ok {
+			_ = setDeadline.SetDeadline(time.Time{})
+		}
 	}
 }

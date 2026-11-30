@@ -36,9 +36,10 @@ const (
 // MessageType enumerates all control-plane message kinds.
 type MessageType string
 
-// HandshakeRole assigns stable PAKE roles to the two peers in a pair.
-// The room creator/coordinator uses HandshakeInitiator and the joining peer
-// uses HandshakeResponder. Both sides must use opposite roles.
+// HandshakeRole assigns stable PAKE roles for a two-peer handshake. In the
+// waiting-room lobby, the coordinator is HandshakeInitiator and the new peer
+// is HandshakeResponder. In a pair room, the lexicographically smaller peer ID
+// is HandshakeInitiator and the larger peer ID is HandshakeResponder.
 type HandshakeRole uint8
 
 const (

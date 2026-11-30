@@ -295,9 +295,6 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 	m.publishPeerEvents(peerEvents...)
 	notifyFileHandlers(addedFiles, fileHandlers)
 
-	// TODO(member-3): run the PAKE handshake (Hoang) before trusting the roster.
-	_ = secret
-
 	m.startLoops(ctx)
 	return joined, roster, nil
 }
@@ -1046,10 +1043,9 @@ func (m *Manager) SecurityProvider() protocol.SecurityProvider {
 	return m.security
 }
 
-// lobbyHandshake runs the PAKE exchange as the initiator and downloads the room
-// key from the coordinator. It must be called while this peer stands in the
-// waiting room. A wrong secret yields a wrapped protocol.ErrUnauthorized; a
-// silent peer yields a wrapped protocol.ErrPeerOffline.
+// lobbyHandshake runs the PAKE exchange as the joining peer's responder and
+// downloads the room key from the coordinator, which is the stable initiator.
+// It must be called while this peer stands in the waiting room.
 func (m *Manager) lobbyHandshake(ctx context.Context, roomID, secret string) error {
 	streams, ok := m.signaler.(StreamSignaler)
 	if !ok {
@@ -1070,7 +1066,7 @@ func (m *Manager) lobbyHandshake(ctx context.Context, roomID, secret string) err
 
 	done := make(chan handshakeOutcome, 1)
 	go func() {
-		provider, err := initiatePAKE(hctx, stream, secret, roomID)
+		provider, err := joinWithPAKEResponder(hctx, stream, secret, lobbyRoomID(roomID))
 		done <- handshakeOutcome{provider: provider, err: err}
 	}()
 
@@ -1101,17 +1097,17 @@ func (m *Manager) pushSignalerSecurity(provider protocol.SecurityProvider) {
 	}
 }
 
-// handshakeOutcome carries the result of the initiator-side PAKE exchange.
+// handshakeOutcome carries the authenticated provider installed by a joining peer.
 type handshakeOutcome struct {
 	provider *security.PAKESecurityProvider
 	err      error
 }
 
-// initiatePAKE performs the initiator half of the handshake and installs the
-// room key that the coordinator sends over the authenticated session.
-func initiatePAKE(ctx context.Context, stream io.ReadWriteCloser, secret, roomID string) (*security.PAKESecurityProvider, error) {
+// joinWithPAKEResponder performs the joining peer's responder half and installs
+// the room key that the coordinator sends over the authenticated session.
+func joinWithPAKEResponder(ctx context.Context, stream io.ReadWriteCloser, secret, lobbyID string) (*security.PAKESecurityProvider, error) {
 	session := security.NewPAKESecurityProvider()
-	if _, err := session.Handshake(ctx, stream, secret, roomID, protocol.HandshakeInitiator); err != nil {
+	if _, err := session.Handshake(ctx, stream, secret, lobbyID, protocol.HandshakeResponder); err != nil {
 		return nil, err
 	}
 	sealed, err := readRoomKeyFrame(stream)
@@ -1174,13 +1170,13 @@ func (m *Manager) lobbyAcceptorLoop(ctx context.Context) {
 		// Serve the handshake inline: the relay "#pake" stream room holds a
 		// single 2-peer pair, so the accept loop must not dial it again until
 		// this handshake is finished.
-		m.runLobbyResponder(ctx, stream)
+		m.runLobbyCoordinatorHandshake(ctx, stream)
 	}
 }
 
-// runLobbyResponder performs the responder half of the PAKE exchange and sends
-// the room key once the session is authenticated.
-func (m *Manager) runLobbyResponder(ctx context.Context, stream io.ReadWriteCloser) {
+// runLobbyCoordinatorHandshake performs the coordinator's initiator half of
+// the PAKE exchange and sends the room key once the session is authenticated.
+func (m *Manager) runLobbyCoordinatorHandshake(ctx context.Context, stream io.ReadWriteCloser) {
 	defer stream.Close()
 
 	m.mu.RLock()
@@ -1196,7 +1192,7 @@ func (m *Manager) runLobbyResponder(ctx context.Context, stream io.ReadWriteClos
 
 	done := make(chan error, 1)
 	go func() {
-		done <- respondPAKE(hctx, stream, secret, roomID, provider)
+		done <- coordinatorPAKEInitiator(hctx, stream, secret, lobbyRoomID(roomID), provider)
 	}()
 
 	select {
@@ -1207,11 +1203,11 @@ func (m *Manager) runLobbyResponder(ctx context.Context, stream io.ReadWriteClos
 	}
 }
 
-// respondPAKE runs the responder half and ships the room key, encrypted with the
-// PAKE session key, over the same stream.
-func respondPAKE(ctx context.Context, stream io.ReadWriteCloser, secret, roomID string, provider *security.PAKESecurityProvider) error {
+// coordinatorPAKEInitiator runs the initiator half and ships the room key,
+// encrypted with the PAKE session key, over the same stream.
+func coordinatorPAKEInitiator(ctx context.Context, stream io.ReadWriteCloser, secret, lobbyID string, provider *security.PAKESecurityProvider) error {
 	session := security.NewPAKESecurityProvider()
-	if _, err := session.Handshake(ctx, stream, secret, roomID, protocol.HandshakeResponder); err != nil {
+	if _, err := session.Handshake(ctx, stream, secret, lobbyID, protocol.HandshakeInitiator); err != nil {
 		return err
 	}
 	sealed, err := session.Encrypt(provider.RoomKey())

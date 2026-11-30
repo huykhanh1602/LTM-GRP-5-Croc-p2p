@@ -54,17 +54,16 @@ type Signaler interface {
 	Close() error
 }
 
-// StreamSignaler is implemented by Signalers that can expose a raw, full-duplex
-// byte stream to the other member of a signalling room. Manager uses it to run
-// the PAKE handshake inside the waiting room before it trusts JOIN/PEER_LIST.
-// The stream is independent of the ControlMessage channel: it carries the PAKE
-// frames and, once the exchange succeeds, the room key.
+// StreamSignaler exposes a raw, full-duplex byte stream to the other member of
+// a signalling room. Manager uses it to run PAKE before it trusts JOIN/PEER_LIST.
+// Stream direction does not determine the PAKE role: the coordinator is always
+// initiator in the lobby, even though it accepts the stream opened by a joiner.
 type StreamSignaler interface {
-	// OpenStream connects to the other member of roomID and returns the local
-	// end of the raw duplex stream (the PAKE initiator side).
+	// OpenStream connects to the other member and returns the dialing side of a
+	// raw duplex stream. For the lobby, the joining peer uses this and is PAKE B.
 	OpenStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error)
-	// AcceptStream waits for an inbound raw duplex stream from the other member
-	// of roomID (the PAKE responder side).
+	// AcceptStream waits for the other member's raw duplex stream. For the lobby,
+	// the coordinator accepts this stream and is PAKE A.
 	AcceptStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error)
 }
 
