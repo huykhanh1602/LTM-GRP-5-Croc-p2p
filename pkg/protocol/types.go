@@ -36,6 +36,16 @@ const (
 // MessageType enumerates all control-plane message kinds.
 type MessageType string
 
+// HandshakeRole assigns stable PAKE roles to the two peers in a pair.
+// The room creator/coordinator uses HandshakeInitiator and the joining peer
+// uses HandshakeResponder. Both sides must use opposite roles.
+type HandshakeRole uint8
+
+const (
+	HandshakeInitiator HandshakeRole = iota
+	HandshakeResponder
+)
+
 const (
 	MsgJoin             MessageType = "JOIN"
 	MsgJoinAck          MessageType = "JOIN_ACK"
@@ -191,8 +201,9 @@ func NewControlMessage(kind MessageType, roomID, senderID string) *ControlMessag
 // SecurityProvider handles PAKE room authentication and AES-256-GCM payload
 // encryption. Implemented in internal/security.
 type SecurityProvider interface {
-	// Handshake runs the PAKE exchange over conn and derives the room key.
-	Handshake(ctx context.Context, conn io.ReadWriteCloser, secret string) (sessionKey []byte, err error)
+	// Handshake runs the PAKE exchange over conn and derives a key bound to
+	// roomID. The two peers must pass opposite roles.
+	Handshake(ctx context.Context, conn io.ReadWriteCloser, secret, roomID string, role HandshakeRole) (sessionKey []byte, err error)
 	// Encrypt seals plaintext with the current room key (nonce is prepended).
 	Encrypt(plaintext []byte) ([]byte, error)
 	// Decrypt opens a ciphertext produced by Encrypt.
