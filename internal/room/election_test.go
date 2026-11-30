@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/huykhanh2141/croc-p2p/pkg/protocol"
+	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
 // waitForCoordinator polls until m reports want as coordinator. Election and

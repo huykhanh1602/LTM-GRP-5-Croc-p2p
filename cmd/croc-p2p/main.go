@@ -9,9 +9,9 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/huykhanh2141/croc-p2p/internal/chunker"
-	"github.com/huykhanh2141/croc-p2p/internal/room"
-	"github.com/huykhanh2141/croc-p2p/pkg/protocol"
+	"github.com/huykhanh1602/croc-p2p/internal/chunker"
+	"github.com/huykhanh1602/croc-p2p/internal/room"
+	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
 const usageText = `croc-p2p - P2P N-N file sharing over the croc relay

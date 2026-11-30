@@ -62,10 +62,11 @@ const (
 type NATType string
 
 const (
-	NATUnknown NATType = "unknown"
-	NATLAN     NATType = "lan"
-	NATSTUN    NATType = "stun"
-	NATRelay   NATType = "relay"
+	NATUnknown   NATType = "unknown"
+	NATLAN       NATType = "lan"
+	NATSTUN      NATType = "stun"
+	NATSymmetric NATType = "symmetric"
+	NATRelay     NATType = "relay"
 )
 
 // Sentinel errors shared across modules. Return them wrapped with %w so callers
@@ -86,19 +87,19 @@ var (
 // PeerInfo is the canonical description of a room member. It is exchanged in
 // JOIN/JOIN_ACK/PEER_LIST messages and kept in the coordinator's member list.
 type PeerInfo struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name"`
-	Addr        string     `json:"addr,omitempty"`       // public ip:port
-	LocalAddr   string     `json:"local_addr,omitempty"` // LAN ip:port
-	NAT         NATType    `json:"nat_type,omitempty"`
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	Addr      string  `json:"addr,omitempty"`       // public ip:port
+	LocalAddr string  `json:"local_addr,omitempty"` // LAN ip:port
+	NAT       NATType `json:"nat_type,omitempty"`
+	// JoinOrder is a monotonic arrival counter assigned by the coordinator in
+	// JOIN_ACK/PEER_LIST. It gives every peer an identical, clock-independent
+	// ordering for coordinator election (0 means "unknown/last").
+	JoinOrder   uint64     `json:"join_order"`
 	Coordinator bool       `json:"coordinator"`
 	Status      PeerStatus `json:"status"`
 	JoinedAt    time.Time  `json:"joined_at"`
 	LastSeen    time.Time  `json:"last_seen"`
-	// JoinOrder is the monotonic arrival order assigned by the coordinator
-	// (1 = first peer in the room, 0 = unknown/unassigned and sorted last,
-	// ties broken by ID).
-	JoinOrder uint64 `json:"join_order,omitempty"`
 }
 
 // FileMeta describes an announced file and its chunk layout. Bitfield is the
@@ -154,24 +155,23 @@ type ChunkData struct {
 // ControlMessage is the single envelope used on the signaling/control plane.
 // Only the fields relevant to Type are populated; the rest stay nil/zero.
 type ControlMessage struct {
-	Version   string      `json:"version"`
-	Type      MessageType `json:"type"`
-	RoomID    string      `json:"room_id,omitempty"`
-	SenderID  string      `json:"sender_id,omitempty"`
-	Timestamp time.Time   `json:"timestamp"`
-	// Term is the coordinator election term for state-carrying control messages
-	// such as PEER_LIST.
-	Term uint64 `json:"term,omitempty"`
-	// Seq is the per-term monotonic sequence number used to discard reordered or
-	// stale control messages within the same term.
-	Seq      uint64          `json:"seq,omitempty"`
-	Peer     *PeerInfo       `json:"peer,omitempty"`
-	Peers    []PeerInfo      `json:"peers,omitempty"`
-	File     *FileMeta       `json:"file,omitempty"`
-	Files    []FileMeta      `json:"files,omitempty"`
-	Bitfield *BitfieldUpdate `json:"bitfield,omitempty"`
-	Election *ElectionInfo   `json:"election,omitempty"`
-	Error    string          `json:"error,omitempty"`
+	Version  string      `json:"version"`
+	Type     MessageType `json:"type"`
+	RoomID   string      `json:"room_id,omitempty"`
+	SenderID string      `json:"sender_id,omitempty"`
+	// Term is the coordinator election term this message belongs to; messages
+	// from an older term are ignored. Seq is a per-sender monotonic sequence
+	// number used to drop duplicates and reordered frames.
+	Term      uint64          `json:"term"`
+	Seq       uint64          `json:"seq"`
+	Timestamp time.Time       `json:"timestamp"`
+	Peer      *PeerInfo       `json:"peer,omitempty"`
+	Peers     []PeerInfo      `json:"peers,omitempty"`
+	File      *FileMeta       `json:"file,omitempty"`
+	Files     []FileMeta      `json:"files,omitempty"`
+	Bitfield  *BitfieldUpdate `json:"bitfield,omitempty"`
+	Election  *ElectionInfo   `json:"election,omitempty"`
+	Error     string          `json:"error,omitempty"`
 }
 
 // NewControlMessage builds an envelope with the protocol version and a UTC
@@ -199,6 +199,22 @@ type SecurityProvider interface {
 	Fingerprint() string
 }
 
+// PeerConn is a full-duplex, end-to-end encrypted data channel to a single
+// peer. Every byte written or read is transparently protected by the room's
+// SecurityProvider, so callers (internal/chunker) can treat it like a plain
+// io.ReadWriteCloser regardless of whether the underlying transport is a
+// direct QUIC stream or a croc relay tunnel.
+type PeerConn interface {
+	io.ReadWriteCloser
+	// PeerID is the remote peer identifier this channel is bound to.
+	PeerID() string
+	// Addr is the remote network address the channel is using.
+	Addr() net.Addr
+	// Relayed reports whether the channel is tunnelled through the relay
+	// fallback instead of a direct P2P connection.
+	Relayed() bool
+}
+
 // TransportProvider abstracts LAN discovery, STUN, QUIC/UDP hole punching and
 // relay fallback. Implemented in internal/transport.
 type TransportProvider interface {
@@ -209,8 +225,13 @@ type TransportProvider interface {
 	PublicAddr(ctx context.Context) (net.Addr, NATType, error)
 	// DialPeer connects directly to a peer, falling back to the relay.
 	DialPeer(ctx context.Context, peer PeerInfo) (io.ReadWriteCloser, error)
+	// GetPeerConn opens an E2EE data channel to peer. It prefers a direct LAN
+	// connection, then STUN-assisted UDP/QUIC hole punching, then the relay.
+	GetPeerConn(ctx context.Context, peer PeerInfo) (PeerConn, error)
 	// AcceptPeer waits for an inbound direct connection.
 	AcceptPeer(ctx context.Context) (io.ReadWriteCloser, PeerInfo, error)
+	// AcceptPeerConn waits for an inbound data channel (direct or relayed).
+	AcceptPeerConn(ctx context.Context) (PeerConn, error)
 	// Close releases listeners and sockets.
 	Close() error
 }
