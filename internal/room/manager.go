@@ -29,22 +29,40 @@ import (
 //  4. Persist/replicate the member list so a new coordinator can take over.
 var _ protocol.RoomManager = (*Manager)(nil)
 
-// Manager tracks the local peer, the member list and subscribers.
+// PeerEventType classifies a membership transition reported by SubscribePeers.
+type PeerEventType string
+
+const (
+	PeerEventJoined  PeerEventType = "joined"
+	PeerEventLeft    PeerEventType = "left"
+	PeerEventOffline PeerEventType = "offline"
+)
+
+// PeerEvent describes one peer joining, leaving or becoming offline.
+type PeerEvent struct {
+	Type PeerEventType
+	Peer protocol.PeerInfo
+}
+
+// Manager tracks the local peer, the member list, the file catalog and subscribers.
 type Manager struct {
 	relayAddr string
 	// signaler carries the control messages. Manager never dials anything
 	// directly, which keeps the roster/election logic testable.
 	signaler Signaler
 
-	mu            sync.RWMutex
-	roomID        string
-	self          protocol.PeerInfo
-	peers         map[string]protocol.PeerInfo
-	coordinatorID string
-	term          uint64
-	seq           uint64
-	subscribers   map[uint64]func(protocol.ControlMessage)
-	nextSub       uint64
+	mu              sync.RWMutex
+	roomID          string
+	self            protocol.PeerInfo
+	peers           map[string]protocol.PeerInfo
+	files           []protocol.FileMeta
+	coordinatorID   string
+	term            uint64
+	seq             uint64
+	subscribers     map[uint64]func(protocol.ControlMessage)
+	peerSubscribers map[uint64]func(PeerEvent)
+	fileSubscribers map[uint64]func(protocol.FileMeta)
+	nextSub         uint64
 
 	heartbeatInterval time.Duration
 	peerTimeout       time.Duration
@@ -96,6 +114,8 @@ func NewWithSignaler(sig Signaler) *Manager {
 		signaler:          sig,
 		peers:             make(map[string]protocol.PeerInfo),
 		subscribers:       make(map[uint64]func(protocol.ControlMessage)),
+		peerSubscribers:   make(map[uint64]func(PeerEvent)),
+		fileSubscribers:   make(map[uint64]func(protocol.FileMeta)),
 		heartbeatInterval: protocol.DefaultHeartbeatInterval,
 		peerTimeout:       protocol.DefaultPeerTimeout,
 		joinTimeout:       defaultJoinTimeout,
@@ -132,6 +152,7 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	m.term++
 	m.seq = 0
 	m.peers = map[string]protocol.PeerInfo{self.ID: self}
+	m.files = nil
 	m.nextJoinOrder = self.JoinOrder
 	m.mu.Unlock()
 
@@ -201,9 +222,12 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 	m.mu.Lock()
 	m.roomID = roomID
 	m.self = self
-	m.applyRosterLocked(list)
+	peerEvents, addedFiles, fileHandlers := m.applyRosterLocked(list)
 	joined, roster := m.self, snapshotPeers(m.peers)
 	m.mu.Unlock()
+
+	m.publishPeerEvents(peerEvents...)
+	notifyFileHandlers(addedFiles, fileHandlers)
 
 	// TODO(member-3): run the PAKE handshake (Hoang) before trusting the roster.
 	_ = secret
@@ -240,6 +264,7 @@ func (m *Manager) LeaveRoom(ctx context.Context) error {
 	}
 
 	m.peers = make(map[string]protocol.PeerInfo)
+	m.files = nil
 	m.self = protocol.PeerInfo{}
 	m.roomID = ""
 	m.coordinatorID = ""
@@ -296,27 +321,50 @@ func (m *Manager) Coordinator() (protocol.PeerInfo, bool) {
 	return peer, ok && m.coordinatorID != ""
 }
 
-// AnnounceFile broadcasts a FILE_ANNOUNCE envelope.
+// Files returns a snapshot of the room's announced file catalog in announcement
+// order. Every FileMeta is cloned so callers cannot mutate the manager's state.
+func (m *Manager) Files() []protocol.FileMeta {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshotFilesLocked()
+}
+
+// AnnounceFile records meta in the room's file catalog (deduplicated by ID /
+// SHA256), broadcasts a FILE_ANNOUNCE envelope to every member in the room and
+// notifies local subscribers. The FileMeta value (including ChunkHashes) is
+// preserved verbatim without modifying or stripping any field.
 func (m *Manager) AnnounceFile(ctx context.Context, meta protocol.FileMeta) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if meta.ID == "" {
+	if meta.ID == "" && meta.SHA256 == "" {
 		return fmt.Errorf("room: announce file with empty id: %w", protocol.ErrInvalidMessage)
 	}
 
-	m.mu.RLock()
+	m.mu.Lock()
 	roomID, selfID := m.roomID, m.self.ID
-	m.mu.RUnlock()
+	added, fileHandlers := m.recordFilesLocked(meta)
+	m.mu.Unlock()
 
+	notifyFileHandlers(added, fileHandlers)
+
+	cloned := cloneFileMeta(meta)
 	msg := protocol.NewControlMessage(protocol.MsgFileAnnounce, roomID, selfID)
-	msg.File = &meta
-	// TODO(member-3): send over the relay and await coordinator acknowledgement.
+	msg.File = &cloned
+	if roomID != "" {
+		m.broadcast(*msg)
+	}
 	m.publish(*msg)
 	return nil
 }
 
-// PublishBitfield broadcasts a BITFIELD_UPDATE envelope.
+// PublishBitfield notifies local ControlMessage subscribers of a
+// BITFIELD_UPDATE envelope.
+//
+// Deprecated: per-chunk HAVE and bitfield updates travel directly over the P2P
+// data channel (internal/chunker + internal/transport). The control plane does
+// not store or forward bitfields; this method is kept only to satisfy
+// protocol.RoomManager until the shared interface is updated.
 func (m *Manager) PublishBitfield(ctx context.Context, update protocol.BitfieldUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -397,6 +445,9 @@ func (m *Manager) Heartbeat(ctx context.Context, peerID string) (time.Duration, 
 
 // Subscribe registers a handler and returns an idempotent unsubscribe func.
 func (m *Manager) Subscribe(handler func(protocol.ControlMessage)) func() {
+	if handler == nil {
+		return func() {}
+	}
 	m.mu.Lock()
 	if m.subscribers == nil {
 		m.subscribers = make(map[uint64]func(protocol.ControlMessage))
@@ -409,6 +460,56 @@ func (m *Manager) Subscribe(handler func(protocol.ControlMessage)) func() {
 	return func() {
 		m.mu.Lock()
 		delete(m.subscribers, id)
+		m.mu.Unlock()
+	}
+}
+
+// SubscribePeers registers a callback for peer membership changes (joined,
+// left, offline) and returns an idempotent unsubscribe function.
+func (m *Manager) SubscribePeers(handler func(PeerEvent)) func() {
+	if handler == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.peerSubscribers == nil {
+		m.peerSubscribers = make(map[uint64]func(PeerEvent))
+	}
+	m.nextSub++
+	id := m.nextSub
+	m.peerSubscribers[id] = handler
+	m.mu.Unlock()
+
+	return func() {
+		m.mu.Lock()
+		delete(m.peerSubscribers, id)
+		m.mu.Unlock()
+	}
+}
+
+// SubscribeFiles registers a callback for announced files and immediately
+// replays every file already in the room's catalog in announcement order. It
+// returns an idempotent unsubscribe function.
+func (m *Manager) SubscribeFiles(handler func(protocol.FileMeta)) func() {
+	if handler == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.fileSubscribers == nil {
+		m.fileSubscribers = make(map[uint64]func(protocol.FileMeta))
+	}
+	m.nextSub++
+	id := m.nextSub
+	m.fileSubscribers[id] = handler
+	replay := m.snapshotFilesLocked()
+	m.mu.Unlock()
+
+	for _, meta := range replay {
+		handler(meta)
+	}
+
+	return func() {
+		m.mu.Lock()
+		delete(m.fileSubscribers, id)
 		m.mu.Unlock()
 	}
 }
@@ -584,6 +685,7 @@ func (m *Manager) sweep(now time.Time) {
 		msg.Peer = &p
 		msg.Error = "liveness timeout"
 		m.publish(*msg)
+		m.publishPeerEvents(PeerEvent{Type: PeerEventOffline, Peer: peer})
 	}
 
 	if coordinatorDown {
@@ -612,9 +714,12 @@ func (m *Manager) coordinatorSilent(reason string) {
 	}
 
 	oldCoordinator := m.coordinatorID
+	var offlineEvent *PeerEvent
 	if peer, ok := m.peers[oldCoordinator]; ok && peer.Status != protocol.PeerOffline {
 		peer.Status = protocol.PeerOffline
 		m.peers[oldCoordinator] = peer
+		ev := PeerEvent{Type: PeerEventOffline, Peer: peer}
+		offlineEvent = &ev
 	}
 
 	m.coordinatorID = m.self.ID
@@ -633,6 +738,13 @@ func (m *Manager) coordinatorSilent(reason string) {
 	}
 	roomID := m.roomID
 	m.mu.Unlock()
+
+	if offlineEvent != nil {
+		m.publishPeerEvents(*offlineEvent)
+	}
+
+	// Take over the waiting room so newcomers can reach the new coordinator.
+	_ = joinWithRetry(context.Background(), m.signaler, lobbyRoomID(roomID), self, m.retryAttempts, m.retryBase, m.retryMax)
 
 	msg := protocol.NewControlMessage(protocol.MsgElectCoordinator, roomID, self.ID)
 	msg.Election = &protocol.ElectionInfo{
@@ -656,6 +768,104 @@ func (m *Manager) publish(msg protocol.ControlMessage) {
 	for _, handler := range handlers {
 		handler(msg)
 	}
+}
+
+func (m *Manager) publishPeerEvents(events ...PeerEvent) {
+	if len(events) == 0 {
+		return
+	}
+	m.mu.RLock()
+	handlers := make([]func(PeerEvent), 0, len(m.peerSubscribers))
+	for _, handler := range m.peerSubscribers {
+		handlers = append(handlers, handler)
+	}
+	m.mu.RUnlock()
+
+	for _, ev := range events {
+		for _, handler := range handlers {
+			handler(ev)
+		}
+	}
+}
+
+func notifyFileHandlers(files []protocol.FileMeta, handlers []func(protocol.FileMeta)) {
+	if len(files) == 0 || len(handlers) == 0 {
+		return
+	}
+	for _, meta := range files {
+		for _, handler := range handlers {
+			handler(cloneFileMeta(meta))
+		}
+	}
+}
+
+// recordFilesLocked appends any files from incoming that are not yet in m.files
+// (deduplicating by FileMeta.ID and non-empty SHA256). Callers must hold m.mu.
+func (m *Manager) recordFilesLocked(incoming ...protocol.FileMeta) ([]protocol.FileMeta, []func(protocol.FileMeta)) {
+	var added []protocol.FileMeta
+	for _, meta := range incoming {
+		if meta.ID == "" && meta.SHA256 == "" {
+			continue
+		}
+		if m.hasFileLocked(meta) {
+			continue
+		}
+		cloned := cloneFileMeta(meta)
+		m.files = append(m.files, cloned)
+		added = append(added, cloneFileMeta(cloned))
+	}
+	if len(added) == 0 || len(m.fileSubscribers) == 0 {
+		return added, nil
+	}
+	handlers := make([]func(protocol.FileMeta), 0, len(m.fileSubscribers))
+	for _, handler := range m.fileSubscribers {
+		handlers = append(handlers, handler)
+	}
+	return added, handlers
+}
+
+func (m *Manager) hasFileLocked(meta protocol.FileMeta) bool {
+	for _, existing := range m.files {
+		if sameFile(existing, meta) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameFile(a, b protocol.FileMeta) bool {
+	if a.ID != "" && b.ID != "" && a.ID == b.ID {
+		return true
+	}
+	if a.SHA256 != "" && b.SHA256 != "" && a.SHA256 == b.SHA256 {
+		return true
+	}
+	return false
+}
+
+func (m *Manager) snapshotFilesLocked() []protocol.FileMeta {
+	if len(m.files) == 0 {
+		return nil
+	}
+	out := make([]protocol.FileMeta, len(m.files))
+	for i, meta := range m.files {
+		out[i] = cloneFileMeta(meta)
+	}
+	return out
+}
+
+func cloneFileMeta(meta protocol.FileMeta) protocol.FileMeta {
+	if meta.Bitfield != nil {
+		bf := make([]byte, len(meta.Bitfield))
+		copy(bf, meta.Bitfield)
+		meta.Bitfield = bf
+	}
+	if meta.ChunkHashes != nil {
+		ch := make([]byte, len(meta.ChunkHashes))
+		copy(ch, meta.ChunkHashes)
+		meta.ChunkHashes = ch
+	}
+	return meta
 }
 
 // joinedBefore reports whether a has coordinator priority over b.
