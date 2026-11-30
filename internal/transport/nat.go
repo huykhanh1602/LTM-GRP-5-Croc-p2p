@@ -1,24 +1,40 @@
 // Package transport implements network discovery, NAT traversal and the data
 // plane for croc-p2p.
 //
-// Strategy order: LAN -> STUN-assisted UDP/QUIC hole punching -> relay
-// fallback. The hole-punching state machine and QUIC listener are owned by the
-// Team Lead (Member 1); this file provides the compiling scaffold plus a real
-// STUN binding request so discovery can be tested immediately.
+// Strategy order for every peer:
+//
+//  1. LAN: dial the peer's LocalAddr directly with a short timeout.
+//  2. STUN-assisted UDP/QUIC simultaneous hole punching towards the peer's
+//     public mapping (works through most cone NATs and CGNAT).
+//  3. Relay fallback: open a data room on the croc relay when both direct
+//     strategies fail (for example behind a symmetric NAT).
+//
+// Every PeerConn that leaves this package is transparently wrapped with the
+// room's protocol.SecurityProvider (AES-256-GCM), so the chunker can read and
+// write plaintext without caring about the underlying transport.
 package transport
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/huykhanh2141/croc-p2p/pkg/protocol"
+	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 	"github.com/pion/stun"
 	"github.com/quic-go/quic-go"
+	"github.com/schollz/croc/v10/src/comm"
+	"github.com/schollz/croc/v10/src/tcp"
 )
 
 // Default STUN servers tried in order during discovery.
@@ -28,26 +44,49 @@ var DefaultSTUNServers = []string{
 	"stun.nextcloud.com:3478",
 }
 
-// Dial/IO timeouts used by the scaffold.
 const (
-	defaultSTUNTimeout = 3 * time.Second
-	defaultDialTimeout = 10 * time.Second
+	// alpn is the QUIC application protocol used for the data plane.
+	alpn = "croc-p2p-data/1"
+
+	defaultSTUNTimeout      = 3 * time.Second
+	defaultDialTimeout      = 10 * time.Second
+	defaultLANTimeout       = 500 * time.Millisecond
+	defaultHolePunchTimeout = 4 * time.Second
+	defaultPunchInterval    = 100 * time.Millisecond
+
+	// defaultRelayPassword matches the croc public relay passphrase.
+	defaultRelayPassword = "pass123"
+
+	// maxSecureFrame caps a single E2EE framed message (64 MiB).
+	maxSecureFrame = 64 << 20
 )
 
+// RelayDialFunc opens a raw relay tunnel for the given relay address and room
+// name. It is a field on Transport so tests can inject an in-process relay.
+type RelayDialFunc func(ctx context.Context, relayAddr, room string) (io.ReadWriteCloser, error)
+
 // Transport is the default protocol.TransportProvider implementation.
-//
-// TODOs for Member 1:
-//  1. Add a QUIC listener and implement simultaneous-open UDP hole punching.
-//  2. Cache and refresh STUN mappings; support CGNAT port prediction.
-//  3. Implement the croc relay framing fallback when direct dials fail.
 var _ protocol.TransportProvider = (*Transport)(nil)
 
-// Transport coordinates discovery and peer connections.
+// Transport coordinates discovery, QUIC hole punching and relay fallback.
 type Transport struct {
 	// Discovery performs STUN lookups.
 	Discovery *NATDiscovery
 	// RelayAddr is the fallback croc relay endpoint.
 	RelayAddr string
+	// RoomID and SelfID are used to derive a deterministic relay data room.
+	RoomID string
+	SelfID string
+	// Security is applied to every PeerConn for end-to-end encryption.
+	Security protocol.SecurityProvider
+	// RelayDial overrides the default croc relay dialer (used by tests).
+	RelayDial RelayDialFunc
+	// ListenAddr forces the UDP bind address (empty means 0.0.0.0:0).
+	ListenAddr string
+
+	// Tuning knobs; zero values select the defaults.
+	LANTimeout       time.Duration
+	HolePunchTimeout time.Duration
 
 	quicConf *quic.Config
 
@@ -55,6 +94,24 @@ type Transport struct {
 	localAddr  net.Addr
 	publicAddr net.Addr
 	natType    protocol.NATType
+
+	setupMu       sync.Mutex
+	closed        bool
+	packetConn    net.PacketConn
+	quicTransport *quic.Transport
+	listener      *quic.Listener
+	clientTLSConf *tls.Config
+	serverTLSConf *tls.Config
+}
+
+// Endpoints is the result of a discovery pass.
+type Endpoints struct {
+	Local     []net.IP
+	LocalAddr net.Addr
+	Public    net.Addr
+	NAT       protocol.NATType
+	// Err records a STUN failure while still returning usable local data.
+	Err error
 }
 
 // New returns a transport with STUN discovery and a QUIC config ready to use.
@@ -72,10 +129,154 @@ func defaultQUICConfig() *quic.Config {
 		HandshakeIdleTimeout: 10 * time.Second,
 		MaxIdleTimeout:       30 * time.Second,
 		KeepAlivePeriod:      15 * time.Second,
+		MaxIncomingStreams:   128,
 	}
 }
 
-// LocalAddr returns the first usable LAN IPv4 address, if any.
+// ---------------------------------------------------------------------------
+// Socket and QUIC setup
+// ---------------------------------------------------------------------------
+
+func (t *Transport) ensurePacketConn() (net.PacketConn, error) {
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+	return t.ensurePacketConnLocked()
+}
+
+func (t *Transport) ensurePacketConnLocked() (net.PacketConn, error) {
+	if t.packetConn != nil {
+		return t.packetConn, nil
+	}
+	if t.closed {
+		return nil, net.ErrClosed
+	}
+	listen := t.ListenAddr
+	if listen == "" {
+		listen = "0.0.0.0:0"
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp4", listen)
+	if err != nil {
+		return nil, fmt.Errorf("transport: resolve listen addr %q: %w", listen, err)
+	}
+	conn, err := net.ListenUDP("udp4", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("transport: bind udp %s: %w", listen, err)
+	}
+	t.packetConn = conn
+	return conn, nil
+}
+
+// Listen binds the shared UDP socket and starts accepting QUIC connections.
+func (t *Transport) Listen() error {
+	return t.ensureQUIC()
+}
+
+func (t *Transport) ensureQUIC() error {
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+	return t.ensureQUICLocked()
+}
+
+func (t *Transport) ensureQUICLocked() error {
+	if t.quicTransport != nil {
+		return nil
+	}
+	if t.closed {
+		return net.ErrClosed
+	}
+	pc, err := t.ensurePacketConnLocked()
+	if err != nil {
+		return err
+	}
+	if t.serverTLSConf == nil {
+		serverConf, err := generateServerTLS()
+		if err != nil {
+			return fmt.Errorf("transport: generate TLS config: %w", err)
+		}
+		t.serverTLSConf = serverConf
+		t.clientTLSConf = &tls.Config{
+			InsecureSkipVerify: true, // authenticity is provided by the room E2EE key
+			NextProtos:         []string{alpn},
+			MinVersion:         tls.VersionTLS12,
+			ServerName:         "croc-p2p",
+		}
+	}
+	// STUN may have left a read deadline on the shared socket.
+	_ = pc.SetReadDeadline(time.Time{})
+
+	tr := &quic.Transport{Conn: pc}
+	listener, err := tr.Listen(t.serverTLSConf, t.quicConf)
+	if err != nil {
+		_ = tr.Close()
+		t.packetConn = nil
+		return fmt.Errorf("transport: start quic listener: %w", err)
+	}
+	t.quicTransport = tr
+	t.listener = listener
+	return nil
+}
+
+func (t *Transport) quicTransportRef() (*quic.Transport, error) {
+	if err := t.ensureQUIC(); err != nil {
+		return nil, err
+	}
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+	if t.quicTransport == nil {
+		return nil, net.ErrClosed
+	}
+	return t.quicTransport, nil
+}
+
+func (t *Transport) listenerRef() (*quic.Listener, error) {
+	if err := t.ensureQUIC(); err != nil {
+		return nil, err
+	}
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+	if t.listener == nil {
+		return nil, net.ErrClosed
+	}
+	return t.listener, nil
+}
+
+func (t *Transport) clientTLS() *tls.Config {
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+	return t.clientTLSConf
+}
+
+func generateServerTLS() (*tls.Config, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+		NextProtos: []string{alpn},
+		MinVersion: tls.VersionTLS12,
+	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+// LocalAddr returns the preferred LAN address of this peer, if known.
 func (t *Transport) LocalAddr() net.Addr {
 	t.mu.RLock()
 	cached := t.localAddr
@@ -84,11 +285,26 @@ func (t *Transport) LocalAddr() net.Addr {
 		return cached
 	}
 
-	ips, err := LocalIPs()
-	if err != nil || len(ips) == 0 {
+	pc, err := t.ensurePacketConn()
+	if err != nil {
 		return nil
 	}
-	addr := &net.UDPAddr{IP: ips[0]}
+
+	var addr net.Addr
+	if local, ok := pc.LocalAddr().(*net.UDPAddr); ok && local.IP != nil && !local.IP.IsUnspecified() {
+		addr = local
+	} else {
+		ips, _ := LocalIPs()
+		port := 0
+		if local, ok := pc.LocalAddr().(*net.UDPAddr); ok {
+			port = local.Port
+		}
+		if len(ips) > 0 {
+			addr = &net.UDPAddr{IP: ips[0], Port: port}
+		} else {
+			addr = pc.LocalAddr()
+		}
+	}
 
 	t.mu.Lock()
 	t.localAddr = addr
@@ -106,74 +322,249 @@ func (t *Transport) PublicAddr(ctx context.Context) (net.Addr, protocol.NATType,
 		return cached, nat, nil
 	}
 
-	if t.Discovery == nil {
-		return nil, protocol.NATUnknown, fmt.Errorf("transport: discovery not configured: %w", protocol.ErrP2PUnavailable)
-	}
-	addr, natType, err := t.Discovery.Discover(ctx)
+	eps, err := t.DiscoverEndpoints(ctx)
 	if err != nil {
 		return nil, protocol.NATUnknown, err
 	}
-
-	t.mu.Lock()
-	t.publicAddr = addr
-	t.natType = natType
-	t.mu.Unlock()
-	return addr, natType, nil
+	if eps.Public == nil {
+		if eps.Err != nil {
+			return nil, protocol.NATUnknown, fmt.Errorf("transport: stun discovery failed: %w", eps.Err)
+		}
+		return nil, protocol.NATUnknown, fmt.Errorf("transport: stun discovery returned no address: %w", protocol.ErrP2PUnavailable)
+	}
+	return eps.Public, eps.NAT, nil
 }
 
-// DialPeer attempts a direct QUIC connection, then falls back to the relay.
-//
-// TODO(member-1): implement UDP simultaneous open + QUIC dial. For now the
-// scaffold validates the peer and returns ErrNotImplemented so callers can
-// exercise the fallback path deliberately.
-func (t *Transport) DialPeer(ctx context.Context, peer protocol.PeerInfo) (io.ReadWriteCloser, error) {
-	if peer.ID == "" {
-		return nil, fmt.Errorf("transport: peer id is required: %w", protocol.ErrInvalidMessage)
+// DiscoverEndpoints enumerates local interfaces, then queries STUN over the
+// shared UDP socket to learn the public IP:port and a preliminary NAT type.
+// A failed STUN lookup is reported in Endpoints.Err while local data remains
+// valid and err is nil.
+func (t *Transport) DiscoverEndpoints(ctx context.Context) (Endpoints, error) {
+	var eps Endpoints
+
+	ips, err := LocalIPs()
+	if err != nil {
+		return eps, err
 	}
-	if err := ctx.Err(); err != nil {
+	eps.Local = ips
+
+	pc, err := t.ensurePacketConn()
+	if err != nil {
+		return eps, err
+	}
+
+	port := 0
+	if local, ok := pc.LocalAddr().(*net.UDPAddr); ok {
+		port = local.Port
+	}
+	if len(ips) > 0 {
+		eps.LocalAddr = &net.UDPAddr{IP: ips[0], Port: port}
+	} else {
+		eps.LocalAddr = pc.LocalAddr()
+	}
+
+	t.mu.Lock()
+	t.localAddr = eps.LocalAddr
+	t.mu.Unlock()
+
+	timeout := defaultSTUNTimeout
+	var servers []string
+	if t.Discovery != nil {
+		if t.Discovery.Timeout > 0 {
+			timeout = t.Discovery.Timeout
+		}
+		servers = t.Discovery.Servers
+	}
+
+	public, nat, stunErr := t.discoverSTUN(ctx, pc, servers, timeout)
+	if stunErr != nil {
+		eps.Err = stunErr
+		if len(ips) > 0 {
+			eps.NAT = protocol.NATLAN
+		} else {
+			eps.NAT = protocol.NATUnknown
+		}
+		return eps, nil
+	}
+
+	eps.Public = public
+	eps.NAT = nat
+	t.mu.Lock()
+	t.publicAddr = public
+	t.natType = nat
+	t.mu.Unlock()
+	return eps, nil
+}
+
+// discoverSTUN runs the STUN binding exchange. The first sample is taken from
+// the shared UDP socket (which QUIC will later own); a second sample from a
+// throw-away connected socket is compared to detect symmetric NAT.
+func (t *Transport) discoverSTUN(ctx context.Context, pc net.PacketConn, servers []string, timeout time.Duration) (net.Addr, protocol.NATType, error) {
+	if len(servers) == 0 {
+		return nil, protocol.NATUnknown, errors.New("no stun servers configured")
+	}
+
+	var (
+		first    *net.UDPAddr
+		firstSrv int = -1
+		lastErr  error
+	)
+
+	// First sample over the shared socket, unless QUIC has already claimed it.
+	t.setupMu.Lock()
+	quicActive := t.quicTransport != nil
+	t.setupMu.Unlock()
+
+	if !quicActive {
+		for i, server := range servers {
+			remote, err := net.ResolveUDPAddr("udp", server)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			conn := &packetConnConn{pc: pc, remote: remote, deadline: timeout}
+			addr, err := stunQuery(ctx, conn, timeout)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			first = addr
+			firstSrv = i
+			break
+		}
+	} else {
+		for i, server := range servers {
+			addr, err := stunMappedAddr(ctx, server, timeout)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if udp, ok := addr.(*net.UDPAddr); ok {
+				first = udp
+				firstSrv = i
+				break
+			}
+		}
+	}
+
+	if first == nil {
+		if lastErr == nil {
+			lastErr = errors.New("no stun server responded")
+		}
+		return nil, protocol.NATUnknown, lastErr
+	}
+
+	nat := protocol.NATSTUN
+	// Second sample from a separate socket, so it never fights QUIC for reads.
+	for i, server := range servers {
+		if i == firstSrv {
+			continue
+		}
+		addr, err := stunMappedAddr(ctx, server, timeout)
+		if err != nil {
+			continue
+		}
+		if second, ok := addr.(*net.UDPAddr); ok {
+			if second.Port != first.Port || !second.IP.Equal(first.IP) {
+				nat = protocol.NATSymmetric
+			}
+			break
+		}
+	}
+	return first, nat, nil
+}
+
+// stunQuery performs one STUN binding request over an arbitrary connection.
+func stunQuery(ctx context.Context, conn stun.Connection, timeout time.Duration) (*net.UDPAddr, error) {
+	client, err := stun.NewClient(conn)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+
+	type result struct {
+		addr *net.UDPAddr
+		err  error
+	}
+	done := make(chan result, 1)
+
+	message := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+	if err := client.Do(message, func(event stun.Event) {
+		if event.Error != nil {
+			done <- result{err: event.Error}
+			return
+		}
+		if event.Message == nil || event.Message.Type != stun.BindingSuccess {
+			done <- result{err: errors.New("transport: unexpected stun response")}
+			return
+		}
+		var xorAddr stun.XORMappedAddress
+		if err := xorAddr.GetFrom(event.Message); err != nil {
+			done <- result{err: err}
+			return
+		}
+		if xorAddr.IP == nil {
+			done <- result{err: errors.New("transport: stun response had no mapped address")}
+			return
+		}
+		done <- result{addr: &net.UDPAddr{IP: xorAddr.IP, Port: xorAddr.Port}}
+	}); err != nil {
 		return nil, err
 	}
 
-	// Placeholder reference so the pinned QUIC dependency is part of the build.
-	_ = t.quicConf
-
-	if peer.Addr == "" {
-		return t.dialRelay(ctx)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(timeout):
+		return nil, errors.New("transport: stun query timed out")
+	case res := <-done:
+		return res.addr, res.err
 	}
-	return nil, fmt.Errorf("transport: direct dial to %s pending (member-1): %w", peer.Addr, protocol.ErrNotImplemented)
 }
 
-// AcceptPeer waits for an inbound direct connection.
-//
-// TODO(member-1): accept on the QUIC listener and return the authenticated peer.
-func (t *Transport) AcceptPeer(ctx context.Context) (io.ReadWriteCloser, protocol.PeerInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, protocol.PeerInfo{}, err
-	}
-	return nil, protocol.PeerInfo{}, fmt.Errorf("transport: inbound QUIC listener pending (member-1): %w", protocol.ErrNotImplemented)
+// packetConnConn adapts a shared net.PacketConn to the io.Reader/Writer that
+// pion/stun's client expects, filtering traffic to a single remote server.
+type packetConnConn struct {
+	pc       net.PacketConn
+	remote   net.Addr
+	deadline time.Duration
+
+	mu     sync.Mutex
+	closed bool
 }
 
-// Close releases cached sockets/listeners.
-func (t *Transport) Close() error {
-	t.mu.Lock()
-	t.localAddr = nil
-	t.publicAddr = nil
-	t.natType = protocol.NATUnknown
-	t.mu.Unlock()
+func (c *packetConnConn) Read(p []byte) (int, error) {
+	for {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return 0, net.ErrClosed
+		}
+		if c.deadline > 0 {
+			_ = c.pc.SetReadDeadline(time.Now().Add(c.deadline))
+		}
+		n, addr, err := c.pc.ReadFrom(p)
+		if err != nil {
+			return 0, err
+		}
+		if addr.String() == c.remote.String() {
+			return n, nil
+		}
+	}
+}
+
+func (c *packetConnConn) Write(p []byte) (int, error) {
+	return c.pc.WriteTo(p, c.remote)
+}
+
+// Close unblocks the reader without closing the shared socket.
+func (c *packetConnConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	_ = c.pc.SetReadDeadline(time.Now())
 	return nil
-}
-
-func (t *Transport) dialRelay(ctx context.Context) (io.ReadWriteCloser, error) {
-	if t.RelayAddr == "" {
-		return nil, fmt.Errorf("transport: no relay configured: %w", protocol.ErrP2PUnavailable)
-	}
-	dialer := &net.Dialer{Timeout: defaultDialTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", t.RelayAddr)
-	if err != nil {
-		return nil, fmt.Errorf("transport: dial relay %s: %w", t.RelayAddr, err)
-	}
-	// TODO(member-1): wrap conn in the croc relay handshake/framing layer.
-	return conn, nil
 }
 
 // NATDiscovery resolves the public mapping of the local socket via STUN.
@@ -210,6 +601,7 @@ func (n *NATDiscovery) Discover(ctx context.Context) (net.Addr, protocol.NATType
 	return nil, protocol.NATUnknown, fmt.Errorf("transport: stun discovery failed: %w", lastErr)
 }
 
+// stunMappedAddr performs a STUN request over a dedicated connected UDP socket.
 func stunMappedAddr(ctx context.Context, server string, timeout time.Duration) (net.Addr, error) {
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "udp", server)
@@ -224,7 +616,6 @@ func stunMappedAddr(ctx context.Context, server string, timeout time.Duration) (
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
 
-	// stun.Connection only needs Read/Write/Close, which net.Conn provides.
 	client, err := stun.NewClient(conn)
 	if err != nil {
 		return nil, err
@@ -287,4 +678,485 @@ func LocalIPs() ([]net.IP, error) {
 		}
 	}
 	return ips, nil
+}
+
+// ---------------------------------------------------------------------------
+// Peer connections
+// ---------------------------------------------------------------------------
+
+// GetPeerConn opens an E2EE data channel to peer, trying LAN, hole punching
+// and finally the relay.
+func (t *Transport) GetPeerConn(ctx context.Context, peer protocol.PeerInfo) (protocol.PeerConn, error) {
+	if peer.ID == "" {
+		return nil, fmt.Errorf("transport: peer id is required: %w", protocol.ErrInvalidMessage)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Step 1: LAN priority with a short timeout.
+	if peer.LocalAddr != "" {
+		if conn, err := t.dialDirect(ctx, peer.LocalAddr, t.lanTimeout(), false); err == nil {
+			return t.openStream(ctx, conn, peer.ID)
+		}
+	}
+
+	// Step 2: STUN-assisted simultaneous UDP hole punching.
+	if peer.Addr != "" {
+		if conn, err := t.dialDirect(ctx, peer.Addr, t.holePunchTimeout(), true); err == nil {
+			return t.openStream(ctx, conn, peer.ID)
+		}
+	}
+
+	// Step 3: relay fallback.
+	return t.dialRelayPeer(ctx, peer)
+}
+
+func (t *Transport) lanTimeout() time.Duration {
+	if t.LANTimeout > 0 {
+		return t.LANTimeout
+	}
+	return defaultLANTimeout
+}
+
+func (t *Transport) holePunchTimeout() time.Duration {
+	if t.HolePunchTimeout > 0 {
+		return t.HolePunchTimeout
+	}
+	return defaultHolePunchTimeout
+}
+
+// writeHello sends a length-prefixed peer ID on a fresh stream. Besides
+// exchanging identity it forces quic-go to emit the first STREAM frame, which
+// is what makes the peer's AcceptStream return.
+func writeHello(w io.Writer, peerID string) error {
+	if len(peerID) > 4096 {
+		peerID = peerID[:4096]
+	}
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(peerID)))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	if len(peerID) > 0 {
+		if _, err := w.Write([]byte(peerID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readHello(r io.Reader) (string, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return "", err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 {
+		return "", nil
+	}
+	if size > 4096 {
+		return "", fmt.Errorf("transport: peer hello too large (%d bytes)", size)
+	}
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
+func (t *Transport) dialDirect(ctx context.Context, addrStr string, timeout time.Duration, punch bool) (*quic.Conn, error) {
+	tr, err := t.quicTransportRef()
+	if err != nil {
+		return nil, err
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp", addrStr)
+	if err != nil {
+		return nil, fmt.Errorf("transport: resolve peer addr %q: %w", addrStr, err)
+	}
+
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	if punch {
+		stop := make(chan struct{})
+		go t.sendPunchProbes(dialCtx, udpAddr, stop)
+		defer close(stop)
+	}
+
+	conn, err := tr.Dial(dialCtx, udpAddr, t.clientTLS(), t.quicConf)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// sendPunchProbes emits small UDP datagrams to the peer's public mapping while
+// the QUIC handshake runs, opening the NAT pinhole in both directions.
+func (t *Transport) sendPunchProbes(ctx context.Context, addr net.Addr, stop <-chan struct{}) {
+	payload := []byte("croc-p2p/punch")
+	ticker := time.NewTicker(defaultPunchInterval)
+	defer ticker.Stop()
+	for {
+		tr, err := t.quicTransportRef()
+		if err == nil {
+			_, _ = tr.WriteTo(payload, addr)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (t *Transport) openStream(ctx context.Context, conn *quic.Conn, peerID string) (protocol.PeerConn, error) {
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = conn.CloseWithError(0, "open stream failed")
+		return nil, fmt.Errorf("transport: open quic stream to %s: %w", peerID, err)
+	}
+	// QUIC streams only become visible to the peer once bytes are written, and
+	// this hello also lets the acceptor learn our peer ID for PeerConn.PeerID().
+	if err := writeHello(stream, t.SelfID); err != nil {
+		_ = conn.CloseWithError(0, "hello failed")
+		return nil, fmt.Errorf("transport: send hello to %s: %w", peerID, err)
+	}
+	addr := conn.RemoteAddr()
+	return t.wrapStream(stream, peerID, addr, false, func() error {
+		return conn.CloseWithError(0, "closed")
+	}), nil
+}
+
+// DialPeer connects to peer (direct when possible, relay otherwise).
+func (t *Transport) DialPeer(ctx context.Context, peer protocol.PeerInfo) (io.ReadWriteCloser, error) {
+	return t.GetPeerConn(ctx, peer)
+}
+
+// AcceptPeerConn waits for an inbound QUIC connection and stream.
+func (t *Transport) AcceptPeerConn(ctx context.Context) (protocol.PeerConn, error) {
+	listener, err := t.listenerRef()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := listener.Accept(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("transport: accept quic connection: %w", err)
+	}
+	stream, err := conn.AcceptStream(ctx)
+	if err != nil {
+		_ = conn.CloseWithError(0, "accept stream failed")
+		return nil, fmt.Errorf("transport: accept quic stream: %w", err)
+	}
+	peerID, err := readHello(stream)
+	if err != nil {
+		_ = conn.CloseWithError(0, "hello failed")
+		return nil, fmt.Errorf("transport: read peer hello: %w", err)
+	}
+	remote := conn.RemoteAddr()
+	if peerID == "" {
+		peerID = remote.String()
+	}
+	return t.wrapStream(stream, peerID, remote, false, func() error {
+		return conn.CloseWithError(0, "closed")
+	}), nil
+}
+
+// AcceptPeer waits for an inbound direct connection.
+func (t *Transport) AcceptPeer(ctx context.Context) (io.ReadWriteCloser, protocol.PeerInfo, error) {
+	conn, err := t.AcceptPeerConn(ctx)
+	if err != nil {
+		return nil, protocol.PeerInfo{}, err
+	}
+	info := protocol.PeerInfo{ID: conn.PeerID(), NAT: protocol.NATSTUN}
+	if conn.Addr() != nil {
+		info.Addr = conn.Addr().String()
+	}
+	if conn.Relayed() {
+		info.NAT = protocol.NATRelay
+	}
+	return conn, info, nil
+}
+
+// ---------------------------------------------------------------------------
+// Relay fallback
+// ---------------------------------------------------------------------------
+
+func (t *Transport) dialRelayPeer(ctx context.Context, peer protocol.PeerInfo) (protocol.PeerConn, error) {
+	relay := t.RelayAddr
+	if relay == "" {
+		relay = protocol.DefaultRelay
+	}
+	room := relayRoomName(t.RoomID, t.SelfID, peer.ID)
+
+	dial := t.RelayDial
+	var (
+		rw  io.ReadWriteCloser
+		err error
+	)
+	if dial != nil {
+		rw, err = dial(ctx, relay, room)
+	} else {
+		rw, err = defaultRelayDial(ctx, relay, room)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("transport: relay fallback to %s failed: %w", peer.ID, err)
+	}
+	return t.wrapStream(rw, peer.ID, relayNetAddr(relay), true, nil), nil
+}
+
+// relayRoomName builds the deterministic data-room name shared by both peers,
+// e.g. "<roomID>#data-<minID>-<maxID>".
+func relayRoomName(roomID, selfID, peerID string) string {
+	small, large := selfID, peerID
+	if large < small {
+		small, large = large, small
+	}
+	if roomID == "" {
+		roomID = "croc-p2p"
+	}
+	return fmt.Sprintf("%s#data-%s-%s", roomID, small, large)
+}
+
+func relayNetAddr(addr string) net.Addr {
+	if resolved, err := net.ResolveTCPAddr("tcp", addr); err == nil {
+		return resolved
+	}
+	return stringAddr(addr)
+}
+
+type stringAddr string
+
+func (s stringAddr) Network() string { return "relay" }
+func (s stringAddr) String() string  { return string(s) }
+
+// defaultRelayDial opens a croc relay tunnel and adapts its framed channel to
+// an io.ReadWriteCloser.
+func defaultRelayDial(ctx context.Context, relayAddr, room string) (io.ReadWriteCloser, error) {
+	timeout := defaultDialTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 && remaining < timeout {
+			timeout = remaining
+		}
+	}
+
+	type dialResult struct {
+		conn *comm.Comm
+		err  error
+	}
+	results := make(chan dialResult, 1)
+	go func() {
+		conn, _, _, err := tcp.ConnectToTCPServer(relayAddr, defaultRelayPassword, room, timeout)
+		results <- dialResult{conn: conn, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		// Release the socket once the in-flight dial finishes.
+		go func() {
+			if res := <-results; res.conn != nil {
+				res.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case res := <-results:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return &commStream{comm: res.conn}, nil
+	}
+}
+
+// commStream adapts croc's message-framed comm.Comm to io.ReadWriteCloser.
+type commStream struct {
+	comm *comm.Comm
+	mu   sync.Mutex
+	buf  []byte
+}
+
+func (s *commStream) Write(p []byte) (int, error) {
+	chunk := append([]byte(nil), p...)
+	if err := s.comm.Send(chunk); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s *commStream) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.buf) == 0 {
+		message, err := s.comm.Receive()
+		if err != nil {
+			return 0, err
+		}
+		if len(message) == 0 {
+			return 0, io.EOF
+		}
+		s.buf = message
+	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+func (s *commStream) Close() error {
+	s.comm.Close()
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// E2EE-wrapped PeerConn
+// ---------------------------------------------------------------------------
+
+func (t *Transport) wrapStream(rw io.ReadWriteCloser, peerID string, addr net.Addr, relayed bool, closeFn func() error) protocol.PeerConn {
+	var stream io.ReadWriteCloser = rw
+	if t.Security != nil {
+		stream = newSecureStream(rw, t.Security)
+	}
+	return &peerConn{
+		rw:      stream,
+		peerID:  peerID,
+		addr:    addr,
+		relayed: relayed,
+		closeFn: closeFn,
+	}
+}
+
+type peerConn struct {
+	rw      io.ReadWriteCloser
+	peerID  string
+	addr    net.Addr
+	relayed bool
+	closeFn func() error
+}
+
+func (p *peerConn) Read(b []byte) (int, error)  { return p.rw.Read(b) }
+func (p *peerConn) Write(b []byte) (int, error) { return p.rw.Write(b) }
+
+func (p *peerConn) Close() error {
+	err := p.rw.Close()
+	if p.closeFn != nil {
+		if closeErr := p.closeFn(); err == nil {
+			err = closeErr
+		}
+	}
+	return err
+}
+
+func (p *peerConn) PeerID() string { return p.peerID }
+func (p *peerConn) Addr() net.Addr { return p.addr }
+func (p *peerConn) Relayed() bool  { return p.relayed }
+
+// secureStream applies AES-256-GCM to a length-prefixed frame per Write call,
+// preserving message boundaries while looking like a plain byte stream.
+type secureStream struct {
+	rw  io.ReadWriteCloser
+	sec protocol.SecurityProvider
+
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+	buf     []byte
+}
+
+func newSecureStream(rw io.ReadWriteCloser, sec protocol.SecurityProvider) *secureStream {
+	return &secureStream{rw: rw, sec: sec}
+}
+
+func (s *secureStream) Write(p []byte) (int, error) {
+	ciphertext, err := s.sec.Encrypt(p)
+	if err != nil {
+		return 0, err
+	}
+	if len(ciphertext) > maxSecureFrame {
+		return 0, fmt.Errorf("transport: secure frame too large (%d bytes)", len(ciphertext))
+	}
+
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(ciphertext)))
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.rw.Write(header[:]); err != nil {
+		return 0, err
+	}
+	if _, err := s.rw.Write(ciphertext); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s *secureStream) Read(p []byte) (int, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	for len(s.buf) == 0 {
+		var header [4]byte
+		if _, err := io.ReadFull(s.rw, header[:]); err != nil {
+			return 0, err
+		}
+		size := binary.BigEndian.Uint32(header[:])
+		if size == 0 || size > maxSecureFrame {
+			return 0, fmt.Errorf("transport: invalid secure frame size %d", size)
+		}
+		ciphertext := make([]byte, size)
+		if _, err := io.ReadFull(s.rw, ciphertext); err != nil {
+			return 0, err
+		}
+		plaintext, err := s.sec.Decrypt(ciphertext)
+		if err != nil {
+			return 0, err
+		}
+		s.buf = plaintext
+	}
+
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+func (s *secureStream) Close() error { return s.rw.Close() }
+
+// ---------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------
+
+// Close releases cached sockets and listeners.
+func (t *Transport) Close() error {
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+
+	var firstErr error
+	if t.listener != nil {
+		if err := t.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+			firstErr = err
+		}
+		t.listener = nil
+	}
+	if t.quicTransport != nil {
+		_ = t.quicTransport.Close()
+		t.quicTransport = nil
+	}
+	if t.packetConn != nil {
+		_ = t.packetConn.Close()
+		t.packetConn = nil
+	}
+
+	t.mu.Lock()
+	t.localAddr = nil
+	t.publicAddr = nil
+	t.natType = protocol.NATUnknown
+	t.mu.Unlock()
+	return firstErr
 }

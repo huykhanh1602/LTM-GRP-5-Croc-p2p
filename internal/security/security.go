@@ -18,7 +18,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/huykhanh2141/croc-p2p/pkg/protocol"
+	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 
 	// TODO(member-2): replace this blank import with the real PAKE calls.
 	// The dependency is pinned now so the module graph is stable from day one.
