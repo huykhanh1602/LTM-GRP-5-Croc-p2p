@@ -90,15 +90,30 @@ const defaultJoinTimeout = 5 * time.Second
 
 // New returns a room manager targeting relayAddr (empty uses DefaultRelay).
 //
-// TODO(member-3): wire this to signaler_relay.go. Until the relay room naming
-// and the PAKE-covered channel are agreed with Khanh/Hoang it keeps using a
-// private in-memory network, so a Manager started this way cannot reach another
-// process yet.
+// TODO(Khanh, internal/transport): plug the real croc TCP RelayDialer into
+// NewWithRelayDialer(relayAddr, dialer) once the TCP dial helper is exposed.
+// Until then New keeps using an isolated in-memory LocalNetwork so existing
+// unit tests run offline without touching internal/transport.
 func New(relayAddr string) *Manager {
 	if relayAddr == "" {
 		relayAddr = protocol.DefaultRelay
 	}
 	m := NewWithSignaler(nil)
+	m.relayAddr = relayAddr
+	return m
+}
+
+// NewWithRelayDialer returns a room manager whose control messages travel over
+// a relaySignaler backed by dialer at relayAddr. If dialer is nil, it falls
+// back to an in-memory LocalNetwork.
+func NewWithRelayDialer(relayAddr string, dialer RelayDialer) *Manager {
+	if relayAddr == "" {
+		relayAddr = protocol.DefaultRelay
+	}
+	if dialer == nil {
+		return New(relayAddr)
+	}
+	m := NewWithSignaler(NewRelaySignaler(relayAddr, dialer))
 	m.relayAddr = relayAddr
 	return m
 }

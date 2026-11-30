@@ -14,6 +14,10 @@ import (
 // relay only pairs two peers per room, so a newcomer must wait and retry.
 var ErrRoomFull = errors.New("room: signalling room is full")
 
+// ErrRateLimited reports that the relay temporarily throttled a room join/dial
+// request and the caller should back off and retry.
+var ErrRateLimited = errors.New("room: signalling relay rate limited")
+
 // Waiting-room retry policy: five attempts with a random delay between 50ms and
 // 250ms, so two newcomers that arrived together spread out instead of colliding
 // again immediately.
@@ -63,7 +67,7 @@ func joinWithRetry(ctx context.Context, sig Signaler, roomID string, self protoc
 		if err = sig.Join(ctx, roomID, self); err == nil {
 			return nil
 		}
-		if !errors.Is(err, ErrRoomFull) {
+		if !errors.Is(err, ErrRoomFull) && !errors.Is(err, ErrRateLimited) {
 			return err
 		}
 		if attempt == attempts-1 {
