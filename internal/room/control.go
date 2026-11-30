@@ -82,6 +82,9 @@ func (m *Manager) handleElection(msg protocol.ControlMessage) {
 		peer.Coordinator = id == coordID
 		m.peers[id] = peer
 	}
+	if term > m.term {
+		m.seq = 0
+	}
 	m.term = term
 	m.coordinatorID = coordID
 	if self, ok := m.peers[m.self.ID]; ok {
@@ -191,11 +194,9 @@ func (m *Manager) handleJoin(msg protocol.ControlMessage) {
 	peer.Status = protocol.PeerOnline
 	peer.Coordinator = false
 	peer.LastSeen = now
-	// TEMPORARY priority assignment: the coordinator stamps the arrival time
-	// with its own clock, so the order never depends on the newcomer's clock.
-	// Once PeerInfo.JoinOrder exists this becomes a monotonic counter (the
-	// types.go proposal is waiting for approval).
-	peer.JoinedAt = m.stampArrivalLocked(now)
+	peer.JoinedAt = now
+	m.nextJoinOrder++
+	peer.JoinOrder = m.nextJoinOrder
 	m.peers[peer.ID] = peer
 	lobby := lobbyRoomID(m.roomID)
 	m.mu.Unlock()
@@ -209,32 +210,17 @@ func (m *Manager) handleJoin(msg protocol.ControlMessage) {
 	m.broadcastRosterExcept("roster changed", msg.Peer.ID)
 }
 
-// stampArrivalLocked hands out a strictly increasing arrival stamp. The
-// coordinator's clock has limited resolution, so two joins can land in the same
-// tick; bumping by a nanosecond keeps the priority order total and identical on
-// every peer.
-//
-// TEMPORARY: replaced by PeerInfo.JoinOrder (a monotonic counter) once the
-// types.go change is approved. Caller must hold m.mu.
-func (m *Manager) stampArrivalLocked(now time.Time) time.Time {
-	if !now.After(m.lastJoinAt) {
-		now = m.lastJoinAt.Add(time.Nanosecond)
-	}
-	m.lastJoinAt = now
-	return now
-}
-
 // handlePeerList adopts the coordinator's roster.
 func (m *Manager) handlePeerList(msg protocol.ControlMessage) {
-	if msg.Election == nil {
+	if msg.Term == 0 {
 		return
 	}
 
 	m.mu.Lock()
-	// TEMPORARY: the term rides in Election.Term until ControlMessage.Term and
-	// ControlMessage.Seq exist. Without Seq only whole-term regressions can be
-	// rejected; a reordered update of the same term is still accepted.
-	stale := m.roomID == "" || msg.RoomID != m.roomID || msg.Election.Term < m.term
+	stale := m.roomID == "" ||
+		msg.RoomID != m.roomID ||
+		msg.Term < m.term ||
+		(msg.Term == m.term && msg.Seq != 0 && msg.Seq <= m.seq)
 	if !stale {
 		m.applyRosterLocked(msg)
 	}
@@ -250,8 +236,12 @@ func (m *Manager) handlePeerList(msg protocol.ControlMessage) {
 // must hold m.mu.
 func (m *Manager) applyRosterLocked(msg protocol.ControlMessage) {
 	roster := make(map[string]protocol.PeerInfo, len(msg.Peers)+1)
+	coordID := msg.SenderID
 	for _, peer := range msg.Peers {
 		roster[peer.ID] = peer
+		if peer.Coordinator {
+			coordID = peer.ID
+		}
 	}
 	if m.self.ID != "" {
 		if self, ok := roster[m.self.ID]; ok {
@@ -263,39 +253,39 @@ func (m *Manager) applyRosterLocked(msg protocol.ControlMessage) {
 		}
 	}
 	m.peers = roster
-	m.term = msg.Election.Term
-	m.coordinatorID = msg.Election.CoordinatorID
+	if msg.Term > m.term {
+		m.seq = msg.Seq
+	} else if msg.Seq > m.seq {
+		m.seq = msg.Seq
+	}
+	m.term = msg.Term
+	if coordID != "" {
+		m.coordinatorID = coordID
+	}
 	if self, ok := m.peers[m.self.ID]; ok {
 		m.self = self
 	}
-	// Keep the arrival-stamp generator ahead of the adopted roster so a future
-	// newcomer cannot sort before an existing member.
+	// Keep the join-order counter ahead of the adopted roster so a future
+	// newcomer cannot sort before an existing member after a coordinator takeover.
 	for _, peer := range m.peers {
-		if peer.JoinedAt.After(m.lastJoinAt) {
-			m.lastJoinAt = peer.JoinedAt
+		if peer.JoinOrder > m.nextJoinOrder {
+			m.nextJoinOrder = peer.JoinOrder
 		}
 	}
 }
 
 // rosterMessage builds a PEER_LIST with the roster in priority order.
-//
-// TEMPORARY: the roster term rides in Election.Term because ControlMessage has
-// no Term/Seq field yet.
-func (m *Manager) rosterMessage(reason string) protocol.ControlMessage {
-	m.mu.RLock()
-	roomID, selfID, coordID, term := m.roomID, m.self.ID, m.coordinatorID, m.term
+func (m *Manager) rosterMessage(_ string) protocol.ControlMessage {
+	m.mu.Lock()
+	m.seq++
+	roomID, selfID, term, seq := m.roomID, m.self.ID, m.term, m.seq
 	peers := snapshotPeers(m.peers)
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	msg := protocol.NewControlMessage(protocol.MsgPeerList, roomID, selfID)
+	msg.Term = term
+	msg.Seq = seq
 	msg.Peers = peers
-	msg.Election = &protocol.ElectionInfo{
-		CoordinatorID: coordID,
-		Term:          term,
-		Reason:        reason,
-	}
-	// TODO(member-3): set ControlMessage.Seq here once it exists so a receiver
-	// can reject an older roster of the same term.
 	return *msg
 }
 

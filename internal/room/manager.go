@@ -42,6 +42,7 @@ type Manager struct {
 	peers         map[string]protocol.PeerInfo
 	coordinatorID string
 	term          uint64
+	seq           uint64
 	subscribers   map[uint64]func(protocol.ControlMessage)
 	nextSub       uint64
 
@@ -52,11 +53,11 @@ type Manager struct {
 	retryBase         time.Duration
 	retryMax          time.Duration
 	pendingPings      map[pingKey]chan struct{}
-	// lastJoinAt is the newest arrival stamp this peer handed out as
-	// coordinator (see stampArrivalLocked).
-	lastJoinAt time.Time
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	// nextJoinOrder is the highest JoinOrder this peer has handed out or
+	// observed in a PEER_LIST.
+	nextJoinOrder uint64
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
 }
 
 // pingKey identifies one outstanding PING. The echoed timestamp works as a
@@ -118,6 +119,7 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	}
 
 	self := newSelfPeer(true)
+	self.JoinOrder = 1
 	lobby := lobbyRoomID(roomID)
 	if err := joinWithRetry(ctx, m.signaler, lobby, self, m.retryAttempts, m.retryBase, m.retryMax); err != nil {
 		return protocol.PeerInfo{}, fmt.Errorf("room: open waiting room %q: %w", lobby, err)
@@ -128,8 +130,9 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	m.self = self
 	m.coordinatorID = self.ID
 	m.term++
+	m.seq = 0
 	m.peers = map[string]protocol.PeerInfo{self.ID: self}
-	m.lastJoinAt = self.JoinedAt
+	m.nextJoinOrder = self.JoinOrder
 	m.mu.Unlock()
 
 	// TODO(member-3): authenticate the room with the PAKE-derived key before
@@ -240,6 +243,8 @@ func (m *Manager) LeaveRoom(ctx context.Context) error {
 	m.self = protocol.PeerInfo{}
 	m.roomID = ""
 	m.coordinatorID = ""
+	m.seq = 0
+	m.nextJoinOrder = 0
 	m.mu.Unlock()
 
 	leave := *protocol.NewControlMessage(protocol.MsgLeave, roomID, self.ID)
@@ -614,6 +619,7 @@ func (m *Manager) coordinatorSilent(reason string) {
 
 	m.coordinatorID = m.self.ID
 	m.term++
+	m.seq = 0
 	term := m.term
 	self := m.self
 	self.Coordinator = true
@@ -656,28 +662,21 @@ func (m *Manager) publish(msg protocol.ControlMessage) {
 //
 // Priority is arrival order: the peer that entered the room first is the
 // coordinator, and the earliest surviving member takes over when that peer
-// leaves or times out. Arrival order comes from PeerInfo.JoinedAt; peers that
-// publish the same timestamp (or none at all) are ordered by peer ID so every
-// machine computes the same winner.
-//
-// NOTE: JoinedAt is currently stamped by each peer's own clock, and clocks can
-// drift between machines (a peer with a fast clock looks "earlier" than it
-// really is). Long term the coordinator should assign JoinedAt/join order when
-// it accepts a JOIN and re-broadcast it in PEER_LIST; that is not implemented
-// yet because it depends on the relay handshake still being designed with
-// Khanh/Hoang.
+// leaves or times out. Arrival order comes from PeerInfo.JoinOrder (assigned by
+// the coordinator starting from 1; 0 means unknown/unassigned and is sorted
+// last). Ties are broken by peer ID so every machine computes the same winner.
 func joinedBefore(a, b protocol.PeerInfo) bool {
 	switch {
-	case a.JoinedAt.IsZero() && b.JoinedAt.IsZero():
+	case a.JoinOrder == 0 && b.JoinOrder == 0:
 		return a.ID < b.ID
-	case a.JoinedAt.IsZero():
-		// Unknown join time counts as "joined last": a peer must not inherit
-		// the coordinator role because its timestamp was lost on the wire.
+	case a.JoinOrder == 0:
+		// Unknown join order counts as "joined last": a peer must not inherit
+		// the coordinator role because its JoinOrder was unset or lost.
 		return false
-	case b.JoinedAt.IsZero():
+	case b.JoinOrder == 0:
 		return true
-	case !a.JoinedAt.Equal(b.JoinedAt):
-		return a.JoinedAt.Before(b.JoinedAt)
+	case a.JoinOrder != b.JoinOrder:
+		return a.JoinOrder < b.JoinOrder
 	default:
 		return a.ID < b.ID
 	}

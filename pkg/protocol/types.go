@@ -95,6 +95,10 @@ type PeerInfo struct {
 	Status      PeerStatus `json:"status"`
 	JoinedAt    time.Time  `json:"joined_at"`
 	LastSeen    time.Time  `json:"last_seen"`
+	// JoinOrder is the monotonic arrival order assigned by the coordinator
+	// (1 = first peer in the room, 0 = unknown/unassigned and sorted last,
+	// ties broken by ID).
+	JoinOrder uint64 `json:"join_order,omitempty"`
 }
 
 // FileMeta describes an announced file and its chunk layout. Bitfield is the
@@ -109,6 +113,10 @@ type FileMeta struct {
 	OwnerID   string    `json:"owner_id"`
 	CreatedAt time.Time `json:"created_at"`
 	Bitfield  []byte    `json:"bitfield,omitempty"`
+	// PieceSize and RootHash support the chunker's canonical file announcement
+	// metadata (Name, Size, PieceSize, RootHash) without breaking existing callers.
+	PieceSize int    `json:"piece_size,omitempty"`
+	RootHash  string `json:"root_hash,omitempty"`
 }
 
 // BitfieldUpdate advertises which chunks a peer currently owns for a file.
@@ -146,18 +154,24 @@ type ChunkData struct {
 // ControlMessage is the single envelope used on the signaling/control plane.
 // Only the fields relevant to Type are populated; the rest stay nil/zero.
 type ControlMessage struct {
-	Version   string          `json:"version"`
-	Type      MessageType     `json:"type"`
-	RoomID    string          `json:"room_id,omitempty"`
-	SenderID  string          `json:"sender_id,omitempty"`
-	Timestamp time.Time       `json:"timestamp"`
-	Peer      *PeerInfo       `json:"peer,omitempty"`
-	Peers     []PeerInfo      `json:"peers,omitempty"`
-	File      *FileMeta       `json:"file,omitempty"`
-	Files     []FileMeta      `json:"files,omitempty"`
-	Bitfield  *BitfieldUpdate `json:"bitfield,omitempty"`
-	Election  *ElectionInfo   `json:"election,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	Version   string      `json:"version"`
+	Type      MessageType `json:"type"`
+	RoomID    string      `json:"room_id,omitempty"`
+	SenderID  string      `json:"sender_id,omitempty"`
+	Timestamp time.Time   `json:"timestamp"`
+	// Term is the coordinator election term for state-carrying control messages
+	// such as PEER_LIST.
+	Term uint64 `json:"term,omitempty"`
+	// Seq is the per-term monotonic sequence number used to discard reordered or
+	// stale control messages within the same term.
+	Seq      uint64          `json:"seq,omitempty"`
+	Peer     *PeerInfo       `json:"peer,omitempty"`
+	Peers    []PeerInfo      `json:"peers,omitempty"`
+	File     *FileMeta       `json:"file,omitempty"`
+	Files    []FileMeta      `json:"files,omitempty"`
+	Bitfield *BitfieldUpdate `json:"bitfield,omitempty"`
+	Election *ElectionInfo   `json:"election,omitempty"`
+	Error    string          `json:"error,omitempty"`
 }
 
 // NewControlMessage builds an envelope with the protocol version and a UTC
