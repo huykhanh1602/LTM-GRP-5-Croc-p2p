@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/huykhanh2141/croc-p2p/pkg/protocol"
+	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
 // slowSignaler delays every PONG by d, standing in for a slow link so the RTT

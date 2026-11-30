@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/huykhanh2141/croc-p2p/pkg/protocol"
+	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
 // testPeer builds a minimal online peer for signalling tests.
