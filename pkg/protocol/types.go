@@ -114,6 +114,12 @@ type FileMeta struct {
 	OwnerID   string    `json:"owner_id"`
 	CreatedAt time.Time `json:"created_at"`
 	Bitfield  []byte    `json:"bitfield,omitempty"`
+
+	// ChunkHashes is the concatenation of the raw 32-byte SHA-256 digest of
+	// every chunk, in chunk order (len == NumChunks*32). It is published by the
+	// original sharer so a downloader can verify each chunk independently of the
+	// peer that sent it. JSON encodes it as a single base64 string.
+	ChunkHashes []byte `json:"chunk_hashes,omitempty"`
 }
 
 // BitfieldUpdate advertises which chunks a peer currently owns for a file.

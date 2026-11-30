@@ -1,17 +1,24 @@
 // Package chunker implements 512 KiB chunking, bitfield bookkeeping,
-// SHA-256 integrity checks and multi-source swarm downloads.
+// per-chunk SHA-256 integrity checks and multi-source swarm downloads.
 //
 // The swarm scheduler and integrity pipeline are owned by the Chunking module
 // owner (Member 4). The fetcher is injected by the transport/room layer so this
 // package stays free of networking concerns.
+//
+// Layout of the package:
+//
+//	swarm.go      Manager, per-file state, disk storage, bitfields, assembly
+//	scheduler.go  Download(): rarest-first scheduling, retry, bad-peer banning
 package chunker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,8 +29,24 @@ import (
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
+const (
+	hashSize = sha256.Size
+
+	// maxChunkSize bounds the chunk size accepted from remote metadata so a
+	// hostile FILE_ANNOUNCE cannot make us allocate absurd buffers.
+	maxChunkSize = 64 << 20
+
+	defaultWorkers      = 8
+	defaultPeerInflight = 4
+)
+
 // FetchFunc fetches one chunk from a source peer. It is implemented by the
 // transport/room integration and injected via SetFetcher.
+//
+// The returned ChunkData.Data is verified by the chunker against the hash list
+// in FileMeta.ChunkHashes; the SHA256 field sent by the peer is not trusted.
+// Return an error wrapping protocol.ErrChunkUnavailable when the peer reports it
+// does not own the chunk.
 type FetchFunc func(ctx context.Context, source protocol.PeerInfo, req protocol.ChunkRequest) (protocol.ChunkData, error)
 
 // Manager is the default protocol.ChunkManager implementation.
@@ -31,26 +54,37 @@ var _ protocol.ChunkManager = (*Manager)(nil)
 
 // Manager keeps per-file state, bitfields and the injected chunk fetcher.
 type Manager struct {
-	mu      sync.RWMutex
-	files   map[string]*fileState
-	fetch   FetchFunc
-	workers int
+	mu           sync.RWMutex
+	files        map[string]*fileState
+	fetch        FetchFunc
+	workers      int
+	peerInflight int
+	partDir      string
+	roomID       string
+	selfID       string
+	onHave       func(fileID string, index uint32)
 }
 
+// fileState is the per-file bookkeeping. Chunk bytes never live in memory: a
+// shared file is read from the original path (read-only) and a downloaded file
+// is written straight into a preallocated .part file with WriteAt.
 type fileState struct {
-	meta       protocol.FileMeta
-	sourcePath string
+	meta     protocol.FileMeta
+	file     *os.File // backing file: source (read-only) or .part (read/write)
+	path     string
+	readOnly bool
 
-	mu     sync.Mutex
-	bits   *bitset.BitSet
-	chunks map[uint32][]byte
+	mu    sync.Mutex
+	bits  *bitset.BitSet            // chunks we own (verified and persisted)
+	peers map[string]*bitset.BitSet // last known bitfield of each remote peer
 }
 
 // New returns a chunk manager with a modest download worker pool.
 func New() *Manager {
 	return &Manager{
-		files:   make(map[string]*fileState),
-		workers: 8,
+		files:        make(map[string]*fileState),
+		workers:      defaultWorkers,
+		peerInflight: defaultPeerInflight,
 	}
 }
 
@@ -61,7 +95,7 @@ func (m *Manager) SetFetcher(fetch FetchFunc) {
 	m.mu.Unlock()
 }
 
-// SetWorkers changes the download concurrency (values < 1 are clamped to 1).
+// SetWorkers changes the total download concurrency (values < 1 become 1).
 func (m *Manager) SetWorkers(n int) {
 	if n < 1 {
 		n = 1
@@ -71,13 +105,60 @@ func (m *Manager) SetWorkers(n int) {
 	m.mu.Unlock()
 }
 
-// PrepareFile hashes a local file and registers its chunk layout.
+// SetPeerInflight limits concurrent requests to a single peer (values < 1
+// become 1). Keeps one slow peer from hoarding every worker.
+func (m *Manager) SetPeerInflight(n int) {
+	if n < 1 {
+		n = 1
+	}
+	m.mu.Lock()
+	m.peerInflight = n
+	m.mu.Unlock()
+}
+
+// SetOnHave registers a callback invoked after each chunk has been downloaded,
+// verified and stored. Use it to broadcast HAVE(index) / BITFIELD_UPDATE so other
+// peers can fetch that chunk from us while our own download is still running.
+// The callback runs on a download worker: keep it quick and non-blocking.
+func (m *Manager) SetOnHave(fn func(fileID string, index uint32)) {
+	m.mu.Lock()
+	m.onHave = fn
+	m.mu.Unlock()
+}
+
+// SetPartDir sets where in-progress downloads are stored. The default is a
+// "croc-p2p" folder under the OS temp directory.
+func (m *Manager) SetPartDir(dir string) {
+	m.mu.Lock()
+	m.partDir = dir
+	m.mu.Unlock()
+}
+
+// SetIdentity tells the chunker which room and peer ID to put in ChunkRequest
+// and which peer ID is "us" (sources with that ID are skipped).
+func (m *Manager) SetIdentity(roomID, selfID string) {
+	m.mu.Lock()
+	m.roomID = roomID
+	m.selfID = selfID
+	m.mu.Unlock()
+}
+
+// PrepareFile hashes a local file in a single pass, producing the whole-file
+// SHA-256 and the SHA-256 of every chunk, and registers it as fully owned so the
+// sharer immediately advertises a complete bitfield.
+//
+// The file stays open (read-only) until Forget or Close so chunks can be served.
 func (m *Manager) PrepareFile(path string) (protocol.FileMeta, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return protocol.FileMeta{}, fmt.Errorf("chunker: open %s: %w", path, err)
 	}
-	defer file.Close()
+	registered := false
+	defer func() {
+		if !registered {
+			_ = file.Close()
+		}
+	}()
 
 	info, err := file.Stat()
 	if err != nil {
@@ -87,87 +168,106 @@ func (m *Manager) PrepareFile(path string) (protocol.FileMeta, error) {
 		return protocol.FileMeta{}, fmt.Errorf("chunker: %s is a directory: %w", path, protocol.ErrInvalidMessage)
 	}
 
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return protocol.FileMeta{}, fmt.Errorf("chunker: hash %s: %w", path, err)
+	size := info.Size()
+	chunkSize := int64(protocol.ChunkSize)
+	numChunks := (size + chunkSize - 1) / chunkSize
+	if numChunks > math.MaxUint32 {
+		return protocol.FileMeta{}, fmt.Errorf("chunker: %s has too many chunks: %w", path, protocol.ErrInvalidMessage)
 	}
-	digest := hex.EncodeToString(hasher.Sum(nil))
 
-	chunkSize := protocol.ChunkSize
-	numChunks := uint32(0)
-	if info.Size() > 0 {
-		numChunks = uint32((info.Size() + int64(chunkSize) - 1) / int64(chunkSize))
+	whole := sha256.New()
+	hashes := make([]byte, 0, int(numChunks)*hashSize)
+	buf := make([]byte, chunkSize)
+	for i := int64(0); i < numChunks; i++ {
+		n := chunkSize
+		if rem := size - i*chunkSize; rem < n {
+			n = rem
+		}
+		if _, err := io.ReadFull(file, buf[:n]); err != nil {
+			return protocol.FileMeta{}, fmt.Errorf("chunker: read chunk %d of %s: %w", i, path, err)
+		}
+		_, _ = whole.Write(buf[:n])
+		sum := sha256.Sum256(buf[:n])
+		hashes = append(hashes, sum[:]...)
 	}
+	digest := hex.EncodeToString(whole.Sum(nil))
+
+	m.mu.RLock()
+	selfID := m.selfID
+	m.mu.RUnlock()
 
 	meta := protocol.FileMeta{
-		ID:        digest,
-		Name:      filepath.Base(path),
-		Size:      info.Size(),
-		ChunkSize: chunkSize,
-		NumChunks: numChunks,
-		SHA256:    digest,
-		CreatedAt: time.Now().UTC(),
+		ID:          digest,
+		Name:        filepath.Base(path),
+		Size:        size,
+		ChunkSize:   int(chunkSize),
+		NumChunks:   uint32(numChunks),
+		SHA256:      digest,
+		OwnerID:     selfID,
+		CreatedAt:   time.Now().UTC(),
+		ChunkHashes: hashes,
+	}
+
+	// The sharer owns every chunk. (The old scaffold left the bitset empty, so
+	// the seeder advertised that it had nothing to give.)
+	bits := bitset.New(uint(numChunks))
+	for i := uint(0); i < uint(numChunks); i++ {
+		bits.Set(i)
 	}
 	state := &fileState{
-		meta:       meta,
-		sourcePath: path,
-		bits:       bitset.New(uint(numChunks)),
-		chunks:     make(map[uint32][]byte),
+		meta:     meta,
+		file:     file,
+		path:     path,
+		readOnly: true,
+		bits:     bits,
+		peers:    make(map[string]*bitset.BitSet),
 	}
 
 	m.mu.Lock()
+	if old, ok := m.files[meta.ID]; ok {
+		_ = old.file.Close()
+	}
 	m.files[meta.ID] = state
 	m.mu.Unlock()
+	registered = true
 
 	return meta, nil
 }
 
-// ReadChunk returns a chunk from the downloaded cache or the source file.
+// RegisterFile validates an announced FileMeta and prepares storage for it. Call
+// it when FILE_ANNOUNCE arrives so peer bitfields can be recorded before the
+// download starts. Download calls it implicitly.
+func (m *Manager) RegisterFile(meta protocol.FileMeta) error {
+	_, err := m.ensureState(meta)
+	return err
+}
+
+// ReadChunk returns the bytes of an owned chunk from the backing file. It is the
+// function the transport layer calls to answer a ChunkRequest.
 func (m *Manager) ReadChunk(fileID string, index uint32) ([]byte, error) {
 	state, err := m.state(fileID)
 	if err != nil {
 		return nil, err
 	}
 	if index >= state.meta.NumChunks {
-		return nil, fmt.Errorf("chunker: chunk %d out of range (0..%d): %w", index, state.meta.NumChunks-1, protocol.ErrInvalidMessage)
+		return nil, fmt.Errorf("chunker: chunk %d out of range (file has %d): %w", index, state.meta.NumChunks, protocol.ErrInvalidMessage)
+	}
+	if !state.has(index) {
+		return nil, fmt.Errorf("chunker: chunk %d of %s not owned: %w", index, fileID, protocol.ErrChunkUnavailable)
 	}
 
-	state.mu.Lock()
-	if data, ok := state.chunks[index]; ok {
-		copied := append([]byte(nil), data...)
-		state.mu.Unlock()
-		return copied, nil
+	buf := make([]byte, state.chunkLen(index))
+	if len(buf) == 0 {
+		return buf, nil
 	}
-	state.mu.Unlock()
-
-	if state.sourcePath == "" {
-		return nil, fmt.Errorf("chunker: chunk %d of %s not downloaded: %w", index, fileID, protocol.ErrChunkUnavailable)
-	}
-
-	file, err := os.Open(state.sourcePath)
-	if err != nil {
-		return nil, fmt.Errorf("chunker: open %s: %w", state.sourcePath, err)
-	}
-	defer file.Close()
-
-	offset := int64(index) * int64(state.meta.ChunkSize)
-	length := int64(state.meta.ChunkSize)
-	if remaining := state.meta.Size - offset; remaining < length {
-		length = remaining
-	}
-	if length <= 0 {
-		return []byte{}, nil
-	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("chunker: seek chunk %d: %w", index, err)
-	}
-
-	buf := make([]byte, length)
-	n, err := io.ReadFull(file, buf)
-	if err != nil && err != io.ErrUnexpectedEOF {
+	n, err := state.file.ReadAt(buf, int64(index)*int64(state.meta.ChunkSize))
+	if n < len(buf) {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, fmt.Errorf("chunker: read chunk %d: %w", index, err)
 	}
-	return buf[:n], nil
+	return buf, nil
 }
 
 // VerifyChunk compares data against a hex-encoded SHA-256 digest.
@@ -179,7 +279,8 @@ func (m *Manager) VerifyChunk(data []byte, expectedSHA256 string) bool {
 	return strings.EqualFold(hex.EncodeToString(sum[:]), expectedSHA256)
 }
 
-// SetBit marks a chunk as owned.
+// SetBit marks a chunk as owned. Only call it once the chunk is verified and
+// stored; Download does this itself.
 func (m *Manager) SetBit(fileID string, index uint32) error {
 	state, err := m.state(fileID)
 	if err != nil {
@@ -209,7 +310,7 @@ func (m *Manager) ClearBit(fileID string, index uint32) error {
 	return nil
 }
 
-// Bitfield returns the binary-marshalled bitset.
+// Bitfield returns the binary-marshalled bitset of owned chunks.
 func (m *Manager) Bitfield(fileID string) ([]byte, error) {
 	state, err := m.state(fileID)
 	if err != nil {
@@ -239,9 +340,11 @@ func (m *Manager) IsComplete(fileID string) bool {
 	return state.bits.Count() >= uint(state.meta.NumChunks)
 }
 
-// AssembleFile writes all chunks to outputPath and verifies the whole-file
-// SHA-256 before returning success.
-func (m *Manager) AssembleFile(fileID, outputPath string) error {
+// AssembleFile copies the completed file to outputPath, verifying the
+// whole-file SHA-256 on the way. The output appears atomically (written to
+// outputPath+".tmp" then renamed) and the backing file is kept, so this peer can
+// keep serving chunks to the swarm after it finished downloading.
+func (m *Manager) AssembleFile(fileID, outputPath string) (err error) {
 	state, err := m.state(fileID)
 	if err != nil {
 		return err
@@ -250,164 +353,150 @@ func (m *Manager) AssembleFile(fileID, outputPath string) error {
 		return fmt.Errorf("chunker: %s is missing chunks: %w", fileID, protocol.ErrFileIncomplete)
 	}
 
-	file, err := os.Create(outputPath)
+	tmpPath := outputPath + ".tmp"
+	out, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		return fmt.Errorf("chunker: create %s: %w", outputPath, err)
+		return fmt.Errorf("chunker: create %s: %w", tmpPath, err)
 	}
-	closed := false
 	defer func() {
-		if !closed {
-			_ = file.Close()
+		if out != nil {
+			_ = out.Close()
+		}
+		if err != nil {
+			_ = os.Remove(tmpPath)
 		}
 	}()
 
 	hasher := sha256.New()
-	var written int64
-	for index := uint32(0); index < state.meta.NumChunks; index++ {
-		data, err := m.ReadChunk(fileID, index)
-		if err != nil {
-			return err
-		}
-		n, err := file.Write(data)
-		if err != nil {
-			return fmt.Errorf("chunker: write chunk %d: %w", index, err)
-		}
-		written += int64(n)
-		_, _ = hasher.Write(data)
+	src := io.NewSectionReader(state.file, 0, state.meta.Size)
+	written, err := io.Copy(io.MultiWriter(out, hasher), src)
+	if err != nil {
+		return fmt.Errorf("chunker: copy to %s: %w", tmpPath, err)
 	}
-
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("chunker: sync %s: %w", outputPath, err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("chunker: close %s: %w", outputPath, err)
-	}
-	closed = true
-
-	if state.meta.Size > 0 && written != state.meta.Size {
+	if written != state.meta.Size {
 		return fmt.Errorf("chunker: wrote %d bytes, expected %d: %w", written, state.meta.Size, protocol.ErrFileIncomplete)
 	}
 	actual := hex.EncodeToString(hasher.Sum(nil))
 	if state.meta.SHA256 != "" && !strings.EqualFold(actual, state.meta.SHA256) {
 		return fmt.Errorf("chunker: assembled sha256 %s != %s: %w", actual, state.meta.SHA256, protocol.ErrChunkHashMismatch)
 	}
+
+	if err = out.Sync(); err != nil {
+		return fmt.Errorf("chunker: sync %s: %w", tmpPath, err)
+	}
+	closeErr := out.Close()
+	out = nil
+	if closeErr != nil {
+		err = fmt.Errorf("chunker: close %s: %w", tmpPath, closeErr)
+		return err
+	}
+	if err = os.Rename(tmpPath, outputPath); err != nil {
+		return fmt.Errorf("chunker: rename to %s: %w", outputPath, err)
+	}
 	return nil
 }
 
-// Download fetches missing chunks from multiple sources in parallel, verifies
-// per-chunk SHA-256 from ChunkData and updates the bitfield as chunks land.
-//
-// TODO(member-4): add rarest-first scheduling, source scoring and retry/backoff
-// when a peer fails mid-transfer.
-func (m *Manager) Download(ctx context.Context, meta protocol.FileMeta, sources []protocol.PeerInfo) error {
-	if len(sources) == 0 {
-		return fmt.Errorf("chunker: no sources for %s: %w", meta.ID, protocol.ErrP2PUnavailable)
-	}
-
-	m.mu.RLock()
-	fetch := m.fetch
-	workers := m.workers
-	m.mu.RUnlock()
-	if fetch == nil {
-		return fmt.Errorf("chunker: chunk fetcher not configured: %w", protocol.ErrNotImplemented)
-	}
-	if workers < 1 {
-		workers = 1
-	}
-
-	state, err := m.ensureState(meta)
+// SetPeerBitfield records the bitfield a peer sent (from BITFIELD_UPDATE or the
+// first message on a direct connection). The raw bytes are validated against the
+// file's chunk count before being decoded.
+func (m *Manager) SetPeerBitfield(fileID, peerID string, raw []byte) error {
+	state, err := m.state(fileID)
 	if err != nil {
 		return err
 	}
-
-	var missing []uint32
-	for index := uint32(0); index < state.meta.NumChunks; index++ {
-		state.mu.Lock()
-		owned := state.bits.Test(uint(index))
-		state.mu.Unlock()
-		if !owned {
-			missing = append(missing, index)
-		}
+	if peerID == "" {
+		return fmt.Errorf("chunker: empty peer id: %w", protocol.ErrInvalidMessage)
 	}
-	if len(missing) == 0 {
+
+	// MarshalBinary layout: 8-byte length followed by the 64-bit words. Reject
+	// anything larger than that before asking bitset to allocate for it.
+	words := (int(state.meta.NumChunks) + 63) / 64
+	if len(raw) < 8 || len(raw) > 8+8*words {
+		return fmt.Errorf("chunker: bitfield of %d bytes for %d chunks: %w", len(raw), state.meta.NumChunks, protocol.ErrInvalidMessage)
+	}
+	bs := bitset.New(0)
+	if err := bs.UnmarshalBinary(raw); err != nil {
+		return fmt.Errorf("chunker: decode bitfield from %s: %v: %w", peerID, err, protocol.ErrInvalidMessage)
+	}
+	if bs.Len() != uint(state.meta.NumChunks) {
+		return fmt.Errorf("chunker: bitfield from %s covers %d chunks, want %d: %w", peerID, bs.Len(), state.meta.NumChunks, protocol.ErrInvalidMessage)
+	}
+
+	state.mu.Lock()
+	state.peers[peerID] = bs
+	state.mu.Unlock()
+	return nil
+}
+
+// MarkPeerHas records a HAVE(index) announcement from a peer.
+func (m *Manager) MarkPeerHas(fileID, peerID string, index uint32) error {
+	state, err := m.state(fileID)
+	if err != nil {
+		return err
+	}
+	if peerID == "" || index >= state.meta.NumChunks {
+		return fmt.Errorf("chunker: invalid HAVE %q/%d: %w", peerID, index, protocol.ErrInvalidMessage)
+	}
+	state.mu.Lock()
+	bs, ok := state.peers[peerID]
+	if !ok {
+		bs = bitset.New(uint(state.meta.NumChunks))
+		state.peers[peerID] = bs
+	}
+	bs.Set(uint(index))
+	state.mu.Unlock()
+	return nil
+}
+
+// RemovePeer forgets a peer's bitfield for every file (peer left or went offline).
+func (m *Manager) RemovePeer(peerID string) {
+	m.mu.RLock()
+	states := make([]*fileState, 0, len(m.files))
+	for _, state := range m.files {
+		states = append(states, state)
+	}
+	m.mu.RUnlock()
+
+	for _, state := range states {
+		state.mu.Lock()
+		delete(state.peers, peerID)
+		state.mu.Unlock()
+	}
+}
+
+// Forget closes a file and, for a download, deletes its .part file. A shared
+// source file is only closed, never deleted.
+func (m *Manager) Forget(fileID string) error {
+	m.mu.Lock()
+	state, ok := m.files[fileID]
+	delete(m.files, fileID)
+	m.mu.Unlock()
+	if !ok {
 		return nil
 	}
-	if workers > len(missing) {
-		workers = len(missing)
-	}
-
-	jobs := make(chan uint32)
-	errCh := make(chan error, len(missing))
-
-	var wg sync.WaitGroup
-	for worker := 0; worker < workers; worker++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for index := range jobs {
-				select {
-				case <-ctx.Done():
-					errCh <- ctx.Err()
-					return
-				default:
-				}
-
-				source := sources[int(index)%len(sources)]
-				req := protocol.ChunkRequest{
-					FileID: meta.ID,
-					Index:  index,
-					// TODO(member-4): populate RoomID and RequesterID from the
-					// room manager context.
-				}
-				chunk, err := fetch(ctx, source, req)
-				if err != nil {
-					errCh <- fmt.Errorf("chunker: fetch chunk %d from %s: %w", index, source.ID, err)
-					continue
-				}
-				if chunk.FileID != "" && chunk.FileID != meta.ID {
-					errCh <- fmt.Errorf("chunker: chunk %d file id %q mismatch: %w", index, chunk.FileID, protocol.ErrInvalidMessage)
-					continue
-				}
-				if chunk.SHA256 != "" && !m.VerifyChunk(chunk.Data, chunk.SHA256) {
-					errCh <- fmt.Errorf("chunker: chunk %d from %s: %w", index, source.ID, protocol.ErrChunkHashMismatch)
-					continue
-				}
-
-				state.mu.Lock()
-				state.chunks[index] = append([]byte(nil), chunk.Data...)
-				state.bits.Set(uint(index))
-				state.mu.Unlock()
-			}
-		}()
-	}
-
-	go func() {
-		defer close(jobs)
-		for _, index := range missing {
-			select {
-			case <-ctx.Done():
-				return
-			case jobs <- index:
-			}
+	err := state.file.Close()
+	if !state.readOnly {
+		if rmErr := os.Remove(state.path); rmErr != nil && err == nil && !os.IsNotExist(rmErr) {
+			err = rmErr
 		}
-	}()
+	}
+	return err
+}
 
-	wg.Wait()
-	close(errCh)
+// Close releases every open file handle.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	files := m.files
+	m.files = make(map[string]*fileState)
+	m.mu.Unlock()
 
 	var firstErr error
-	for err := range errCh {
-		if firstErr == nil {
+	for _, state := range files {
+		if err := state.file.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if firstErr != nil {
-		return firstErr
-	}
-	if !m.IsComplete(meta.ID) {
-		return fmt.Errorf("chunker: download of %s incomplete: %w", meta.ID, protocol.ErrFileIncomplete)
-	}
-	return nil
+	return firstErr
 }
 
 func (m *Manager) state(fileID string) (*fileState, error) {
@@ -420,27 +509,127 @@ func (m *Manager) state(fileID string) (*fileState, error) {
 	return state, nil
 }
 
+// ensureState validates remote metadata and creates the preallocated .part
+// file. Metadata comes from other peers, so every field is checked: a chunk hash
+// list of the wrong length or an inconsistent chunk count is rejected here
+// instead of surfacing later as a confusing failure.
 func (m *Manager) ensureState(meta protocol.FileMeta) (*fileState, error) {
 	if meta.ID == "" {
 		return nil, fmt.Errorf("chunker: empty file id: %w", protocol.ErrInvalidMessage)
 	}
-	if meta.ChunkSize <= 0 {
+	if meta.ChunkSize == 0 {
 		meta.ChunkSize = protocol.ChunkSize
 	}
-	if meta.NumChunks == 0 && meta.Size > 0 {
-		meta.NumChunks = uint32((meta.Size + int64(meta.ChunkSize) - 1) / int64(meta.ChunkSize))
+	if meta.ChunkSize < 0 || meta.ChunkSize > maxChunkSize {
+		return nil, fmt.Errorf("chunker: chunk size %d out of range: %w", meta.ChunkSize, protocol.ErrInvalidMessage)
 	}
+	chunkSize := int64(meta.ChunkSize)
+	if meta.Size < 0 || meta.Size > math.MaxInt64-chunkSize {
+		return nil, fmt.Errorf("chunker: file size %d out of range: %w", meta.Size, protocol.ErrInvalidMessage)
+	}
+	expected := (meta.Size + chunkSize - 1) / chunkSize
+	if expected > math.MaxUint32 {
+		return nil, fmt.Errorf("chunker: too many chunks: %w", protocol.ErrInvalidMessage)
+	}
+	if meta.NumChunks != 0 && int64(meta.NumChunks) != expected {
+		return nil, fmt.Errorf("chunker: num_chunks %d does not match size %d: %w", meta.NumChunks, meta.Size, protocol.ErrInvalidMessage)
+	}
+	meta.NumChunks = uint32(expected)
+	if len(meta.ChunkHashes) != int(expected)*hashSize {
+		return nil, fmt.Errorf("chunker: need %d bytes of chunk hashes, got %d (FILE_ANNOUNCE without per-chunk hashes?): %w",
+			int(expected)*hashSize, len(meta.ChunkHashes), protocol.ErrInvalidMessage)
+	}
+	meta.ChunkHashes = append([]byte(nil), meta.ChunkHashes...)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if state, ok := m.files[meta.ID]; ok {
 		return state, nil
 	}
+
+	dir := m.partDir
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "croc-p2p")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("chunker: create part dir %s: %w", dir, err)
+	}
+	// Hash the ID for the file name: it comes from the network and must never
+	// be able to escape the part directory.
+	idSum := sha256.Sum256([]byte(meta.ID))
+	path := filepath.Join(dir, hex.EncodeToString(idSum[:])+".part")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("chunker: create %s: %w", path, err)
+	}
+	if err := file.Truncate(meta.Size); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return nil, fmt.Errorf("chunker: preallocate %s: %w", path, err)
+	}
+
 	state := &fileState{
-		meta:   meta,
-		bits:   bitset.New(uint(meta.NumChunks)),
-		chunks: make(map[uint32][]byte),
+		meta:  meta,
+		file:  file,
+		path:  path,
+		bits:  bitset.New(uint(meta.NumChunks)),
+		peers: make(map[string]*bitset.BitSet),
 	}
 	m.files[meta.ID] = state
 	return state, nil
+}
+
+// chunkLen is the byte length of chunk index (the last chunk may be shorter).
+func (s *fileState) chunkLen(index uint32) int64 {
+	n := s.meta.Size - int64(index)*int64(s.meta.ChunkSize)
+	if n > int64(s.meta.ChunkSize) {
+		n = int64(s.meta.ChunkSize)
+	}
+	if n < 0 {
+		n = 0
+	}
+	return n
+}
+
+func (s *fileState) has(index uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bits.Test(uint(index))
+}
+
+// peerHas reports whether a peer is believed to own a chunk. A peer whose
+// bitfield we have never received is assumed to own everything: it was offered
+// as a source, and a wrong guess just costs one failed request.
+func (s *fileState) peerHas(peerID string, index uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bs, ok := s.peers[peerID]
+	if !ok {
+		return true
+	}
+	return bs.Test(uint(index))
+}
+
+// verify checks data against the sharer-published hash of chunk index.
+func (s *fileState) verify(index uint32, data []byte) bool {
+	if int64(len(data)) != s.chunkLen(index) {
+		return false
+	}
+	want := s.meta.ChunkHashes[int(index)*hashSize : (int(index)+1)*hashSize]
+	sum := sha256.Sum256(data)
+	return bytes.Equal(sum[:], want)
+}
+
+// writeChunk stores a verified chunk at its offset and then marks it owned.
+func (s *fileState) writeChunk(index uint32, data []byte) error {
+	if s.readOnly {
+		return fmt.Errorf("chunker: %s is a read-only source: %w", s.meta.ID, protocol.ErrInvalidMessage)
+	}
+	if _, err := s.file.WriteAt(data, int64(index)*int64(s.meta.ChunkSize)); err != nil {
+		return fmt.Errorf("chunker: write chunk %d: %w", index, err)
+	}
+	s.mu.Lock()
+	s.bits.Set(uint(index))
+	s.mu.Unlock()
+	return nil
 }
