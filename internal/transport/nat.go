@@ -996,6 +996,12 @@ func (s *commStream) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+		// The croc relay periodically emits a 1-byte {0x01} keepalive frame to
+		// keep NAT bindings open. It is not part of the encrypted data stream
+		// and must be discarded, otherwise it corrupts the secure frame decoder.
+		if len(message) == 1 && message[0] == 0x01 {
+			continue
+		}
 		if len(message) == 0 {
 			return 0, io.EOF
 		}

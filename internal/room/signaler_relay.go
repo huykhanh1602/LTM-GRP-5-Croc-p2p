@@ -1,10 +1,13 @@
 package room
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -126,25 +129,147 @@ func classifyRelayError(roomName string, err error) error {
 	}
 }
 
-// TODO(Hoang, internal/security): control messages (including JOIN — "JOIN chưa
-// xác thực") are currently serialized as plaintext JSON frames. Once Hoang
-// exposes the control-plane PAKE / AES-256-GCM hook, wrap marshalControlFrame
-// and unmarshalControlFrame so every frame on the relay is authenticated and
-// encrypted without changing the Signaler contract.
-func marshalControlFrame(msg protocol.ControlMessage) ([]byte, error) {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return nil, fmt.Errorf("room: marshal control message: %w", err)
+// Control-plane frames on the croc relay are tagged and length-prefixed. The
+// first byte tells the receiver whether the JSON envelope is sealed with the
+// room key:
+//
+//   - lobby frames (roomID#lobby) are always plaintext: they carry the PAKE
+//     handshake and the JOIN that happens before a room key exists.
+//   - pair-room frames (roomID#idA-idB) are sealed with the room's
+//     SecurityProvider once a RoomKey is installed, so any observer (including
+//     the relay itself) only sees ciphertext.
+const (
+	// controlFramePlain marks a JSON envelope that was not encrypted.
+	controlFramePlain byte = 0x00
+	// controlFrameEncrypted marks a blob sealed by SecurityProvider.Encrypt.
+	controlFrameEncrypted byte = 0x01
+
+	// maxControlFrame caps one framed control message (64 MiB).
+	maxControlFrame = 64 << 20
+)
+
+// pairRoomID builds the deterministic two-peer relay room name shared by both
+// members: "<roomID>#<minID>-<maxID>".
+func pairRoomID(roomID, a, b string) string {
+	small, large := a, b
+	if large < small {
+		small, large = large, small
 	}
-	return data, nil
+	return fmt.Sprintf("%s#%s-%s", roomID, small, large)
 }
 
-func unmarshalControlFrame(payload []byte) (protocol.ControlMessage, error) {
+// isPairRoom reports whether roomID is a coordinator pair channel
+// ("<roomID>#<idA>-<idB>") rather than the waiting room, the "#pake" stream room
+// or a data-plane room.
+func isPairRoom(roomID string) bool {
+	idx := strings.LastIndex(roomID, "#")
+	if idx < 0 {
+		return false
+	}
+	suffix := roomID[idx+1:]
+	if suffix == "" || suffix == "lobby" || suffix == "pake" || strings.HasPrefix(suffix, "data-") {
+		return false
+	}
+	parts := strings.SplitN(suffix, "-", 2)
+	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+}
+
+// pakeStreamRoomID derives the dedicated relay sub-room that carries the raw
+// PAKE byte stream for the waiting room: "<roomID>#pake". A dedicated room is
+// required because the croc relay is message-framed and the PAKE exchange needs
+// a clean, ordered byte stream that must not interleave with JOIN/PEER_LIST
+// control frames on "<roomID>#lobby".
+func pakeStreamRoomID(roomID string) string {
+	return baseRoomName(roomID) + "#pake"
+}
+
+// marshalControlFrame serializes msg into a tagged, optionally encrypted frame.
+// Encryption is applied only for pair channels once a room key exists; lobby and
+// handshake traffic stays readable.
+func marshalControlFrame(msg protocol.ControlMessage, sec protocol.SecurityProvider, roomID string) ([]byte, error) {
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("room: marshal control frame: %w", err)
+	}
+
+	if sec != nil && sec.Fingerprint() != "" && isPairRoom(roomID) {
+		sealed, err := sec.Encrypt(payload)
+		if err != nil {
+			return nil, fmt.Errorf("room: encrypt control frame for %q: %w", roomID, err)
+		}
+		return append([]byte{controlFrameEncrypted}, sealed...), nil
+	}
+
+	frame := make([]byte, 0, len(payload)+1)
+	frame = append(frame, controlFramePlain)
+	frame = append(frame, payload...)
+	return frame, nil
+}
+
+// unmarshalControlFrame decodes a frame produced by marshalControlFrame.
+func unmarshalControlFrame(frame []byte, sec protocol.SecurityProvider, roomID string) (protocol.ControlMessage, error) {
+	if len(frame) < 1 {
+		return protocol.ControlMessage{}, fmt.Errorf("room: empty control frame: %w", protocol.ErrInvalidMessage)
+	}
+
+	payload := frame[1:]
+	switch frame[0] {
+	case controlFramePlain:
+		// Nothing to do.
+	case controlFrameEncrypted:
+		if sec == nil {
+			return protocol.ControlMessage{}, fmt.Errorf("room: encrypted control frame but no security provider for %q: %w", roomID, protocol.ErrUnauthorized)
+		}
+		plaintext, err := sec.Decrypt(payload)
+		if err != nil {
+			return protocol.ControlMessage{}, fmt.Errorf("room: decrypt control frame for %q: %w", roomID, err)
+		}
+		payload = plaintext
+	default:
+		return protocol.ControlMessage{}, fmt.Errorf("room: unknown control frame tag 0x%02x: %w", frame[0], protocol.ErrInvalidMessage)
+	}
+
 	var msg protocol.ControlMessage
 	if err := json.Unmarshal(payload, &msg); err != nil {
-		return protocol.ControlMessage{}, fmt.Errorf("room: unmarshal control message: %w", err)
+		return protocol.ControlMessage{}, fmt.Errorf("room: decode control frame: %w", err)
 	}
 	return msg, nil
+}
+
+// writeControlFrame writes one tagged control frame with a 4-byte big-endian
+// length prefix to a byte stream.
+func writeControlFrame(w io.Writer, msg protocol.ControlMessage, sec protocol.SecurityProvider, roomID string) error {
+	frame, err := marshalControlFrame(msg, sec, roomID)
+	if err != nil {
+		return err
+	}
+	if len(frame) > maxControlFrame {
+		return fmt.Errorf("room: control frame too large (%d bytes): %w", len(frame), protocol.ErrInvalidMessage)
+	}
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(frame)))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	_, err = w.Write(frame)
+	return err
+}
+
+// readControlFrame reads one length-prefixed control frame and decodes it.
+func readControlFrame(r io.Reader, sec protocol.SecurityProvider, roomID string) (protocol.ControlMessage, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return protocol.ControlMessage{}, err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || size > maxControlFrame {
+		return protocol.ControlMessage{}, fmt.Errorf("room: invalid control frame size %d: %w", size, protocol.ErrInvalidMessage)
+	}
+	frame := make([]byte, size)
+	if _, err := io.ReadFull(r, frame); err != nil {
+		return protocol.ControlMessage{}, err
+	}
+	return unmarshalControlFrame(frame, sec, roomID)
 }
 
 // relaySignaler implements Signaler over 2-peer croc relay rooms (one "#lobby"
@@ -166,12 +291,16 @@ type relaySignaler struct {
 	closed     bool
 	self       protocol.PeerInfo
 	baseRoomID string
-	conns      map[string]FrameConn     // relay roomName -> active FrameConn
-	dialing    map[string]chan struct{} // relay roomName -> in-flight dial barrier
-	keepLobby  map[string]bool          // lobby roomName -> auto-reopen on EOF
+	sec        protocol.SecurityProvider // encrypts pair-room frames once the key exists
+	conns      map[string]FrameConn      // relay roomName -> active FrameConn
+	dialing    map[string]chan struct{}  // relay roomName -> in-flight dial barrier
+	keepLobby  map[string]bool           // lobby roomName -> auto-reopen on EOF
 }
 
-var _ Signaler = (*relaySignaler)(nil)
+var (
+	_ Signaler       = (*relaySignaler)(nil)
+	_ StreamSignaler = (*relaySignaler)(nil)
+)
 
 // NewRelaySignaler creates a Signaler that speaks JSON-framed ControlMessages
 // over 2-peer relay rooms opened through dialer.
@@ -206,6 +335,20 @@ func (s *relaySignaler) SetRetryPolicy(attempts int, base, max time.Duration) {
 	s.retryAttempts = attempts
 	s.retryBase = base
 	s.retryMax = max
+}
+
+// SetSecurityProvider installs the room key used to seal pair-room control
+// frames. Manager calls this once the PAKE handshake has produced the key.
+func (s *relaySignaler) SetSecurityProvider(sec protocol.SecurityProvider) {
+	s.mu.Lock()
+	s.sec = sec
+	s.mu.Unlock()
+}
+
+func (s *relaySignaler) securityProvider() protocol.SecurityProvider {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sec
 }
 
 // Join enters a relay room (defaults to "<roomID>#lobby" when roomID has no
@@ -315,11 +458,7 @@ func (s *relaySignaler) SendRoom(ctx context.Context, roomID string, msg protoco
 		return fmt.Errorf("room: relay signaler: not in room %q: %w", targetRoom, protocol.ErrPeerOffline)
 	}
 
-	payload, err := marshalControlFrame(msg)
-	if err != nil {
-		return err
-	}
-	if err := conn.Send(payload); err != nil {
+	if err := s.sendControl(conn, msg, targetRoom); err != nil {
 		s.dropConn(targetRoom, conn)
 		return fmt.Errorf("room: relay signaler: send to room %q: %w", targetRoom, protocol.ErrPeerOffline)
 	}
@@ -365,23 +504,19 @@ func (s *relaySignaler) Send(ctx context.Context, to string, msg protocol.Contro
 	}
 
 	pairRoom := PairRoomName(baseRoom, selfID, to)
-	payload, err := marshalControlFrame(msg)
-	if err != nil {
-		return err
-	}
 
 	conn, err := s.ensureConn(ctx, pairRoom)
 	if err != nil {
 		return fmt.Errorf("room: relay signaler: dial pair room %q: %w", pairRoom, err)
 	}
-	if err := conn.Send(payload); err != nil {
+	if err := s.sendControl(conn, msg, pairRoom); err != nil {
 		// The cached tunnel may have gone stale; drop it and try once more.
 		s.dropConn(pairRoom, conn)
 		conn, err = s.ensureConn(ctx, pairRoom)
 		if err != nil {
 			return fmt.Errorf("room: relay signaler: redial pair room %q: %w", pairRoom, err)
 		}
-		if sendErr := conn.Send(payload); sendErr != nil {
+		if sendErr := s.sendControl(conn, msg, pairRoom); sendErr != nil {
 			s.dropConn(pairRoom, conn)
 			return fmt.Errorf("room: relay signaler: send to %q over %q: %w", to, pairRoom, protocol.ErrPeerOffline)
 		}
@@ -533,23 +668,88 @@ func (s *relaySignaler) readLoop(roomName string, conn FrameConn) {
 	}()
 
 	for {
-		payload, err := conn.Receive()
+		msg, err := s.recvControl(conn, roomName)
 		if err != nil {
 			return
-		}
-		if len(payload) == 0 || isKeepaliveFrame(payload) {
-			continue
-		}
-		msg, err := unmarshalControlFrame(payload)
-		if err != nil {
-			// Ignore malformed frames so a stray non-JSON packet cannot crash
-			// the control plane.
-			continue
 		}
 		if msg.Type == protocol.MsgPeerList {
 			s.prewarmPairsFromRoster(msg)
 		}
 		s.deliver(msg)
+	}
+}
+
+// sendControl serializes one length-prefixed, tagged control frame and sends it
+// as a single relay message so concurrent senders never interleave.
+func (s *relaySignaler) sendControl(conn FrameConn, msg protocol.ControlMessage, roomName string) error {
+	var buf bytes.Buffer
+	if err := writeControlFrame(&buf, msg, s.securityProvider(), roomName); err != nil {
+		return err
+	}
+	return conn.Send(buf.Bytes())
+}
+
+// recvControl reads one relay message, skips keepalive frames and decodes the
+// control frame inside it.
+func (s *relaySignaler) recvControl(conn FrameConn, roomName string) (protocol.ControlMessage, error) {
+	for {
+		payload, err := conn.Receive()
+		if err != nil {
+			return protocol.ControlMessage{}, err
+		}
+		if len(payload) == 0 || isKeepaliveFrame(payload) {
+			continue
+		}
+		return readControlFrame(&sliceReader{data: payload}, s.securityProvider(), roomName)
+	}
+}
+
+// OpenStream dials the dedicated PAKE stream room and returns the initiator's
+// end of the raw duplex byte stream.
+func (s *relaySignaler) OpenStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	room := pakeStreamRoomID(roomID)
+	conn, err := s.dialRoomWithRetry(ctx, room)
+	if err != nil {
+		return nil, err
+	}
+	return newFrameStream(conn), nil
+}
+
+// AcceptStream dials the dedicated PAKE stream room as the responder and waits
+// for the initiator's first frame before returning, so the coordinator's accept
+// loop is only unblocked by a real peer (not by its own empty dial).
+func (s *relaySignaler) AcceptStream(ctx context.Context, roomID string) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	room := pakeStreamRoomID(roomID)
+	conn, err := s.dialRoomWithRetry(ctx, room)
+	if err != nil {
+		return nil, err
+	}
+	fs := newFrameStream(conn)
+
+	done := make(chan error, 1)
+	go func() { done <- fs.prime() }()
+
+	timer := time.NewTimer(pakePrimeTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			_ = fs.Close()
+			return nil, err
+		}
+		return fs, nil
+	case <-ctx.Done():
+		_ = fs.Close()
+		return nil, ctx.Err()
+	case <-timer.C:
+		_ = fs.Close()
+		return nil, fmt.Errorf("room: relay signaler: no PAKE peer for %q: %w", room, protocol.ErrPeerOffline)
 	}
 }
 
@@ -633,4 +833,92 @@ func (s *relaySignaler) deliver(msg protocol.ControlMessage) {
 	case <-s.bgCtx.Done():
 	default:
 	}
+}
+
+// pakePrimeTimeout bounds how long the PAKE responder waits for the initiator's
+// first frame after opening its side of the "#pake" stream room. It keeps the
+// coordinator's accept loop from pinning a relay room forever when no newcomer
+// shows up.
+const pakePrimeTimeout = 30 * time.Second
+
+// sliceReader exposes a single relay message as an io.Reader so readControlFrame
+// can parse its 4-byte length prefix and body.
+type sliceReader struct {
+	data []byte
+}
+
+func (r *sliceReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// frameStream adapts a message-framed FrameConn to an io.ReadWriteCloser used by
+// the PAKE handshake. Each Write is sent as one relay message; Read concatenates
+// inbound messages into an ordered byte stream. Relay keepalive frames are
+// already discarded by FrameConn.Receive.
+type frameStream struct {
+	conn FrameConn
+
+	writeMu sync.Mutex
+	readMu  sync.Mutex
+	buf     []byte
+}
+
+func newFrameStream(conn FrameConn) *frameStream {
+	return &frameStream{conn: conn}
+}
+
+func (s *frameStream) Write(p []byte) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	chunk := append([]byte(nil), p...)
+	if err := s.conn.Send(chunk); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s *frameStream) Read(p []byte) (int, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	for len(s.buf) == 0 {
+		msg, err := s.conn.Receive()
+		if err != nil {
+			return 0, err
+		}
+		if len(msg) == 0 {
+			continue
+		}
+		s.buf = append(s.buf, msg...)
+	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+// prime blocks until the first inbound message arrives and buffers it so the
+// responder only proceeds once a real PAKE offer is on the wire.
+func (s *frameStream) prime() error {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	for len(s.buf) == 0 {
+		msg, err := s.conn.Receive()
+		if err != nil {
+			return err
+		}
+		if len(msg) > 0 {
+			s.buf = append(s.buf, msg...)
+		}
+	}
+	return nil
+}
+
+func (s *frameStream) Close() error {
+	return s.conn.Close()
 }

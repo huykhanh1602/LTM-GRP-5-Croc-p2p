@@ -61,6 +61,13 @@ type Manager struct {
 	// secret is the shared room secret used to answer PAKE handshakes while this
 	// peer acts as coordinator.
 	secret string
+	// selfLocalAddr / selfPublicAddr / selfNAT are the data-plane addresses this
+	// peer advertises in JOIN/PEER_LIST so peers on other machines can attempt a
+	// direct QUIC dial or fall back to the relay. They are populated by the
+	// caller (internal/p2p) before CreateRoom/JoinRoom.
+	selfLocalAddr  string
+	selfPublicAddr string
+	selfNAT        protocol.NATType
 
 	mu              sync.RWMutex
 	roomID          string
@@ -129,6 +136,17 @@ func NewWithRelayDialer(relayAddr string, dialer RelayDialer) *Manager {
 	return m
 }
 
+// SetSelfAddress records the data-plane addresses this peer advertises in
+// JOIN/PEER_LIST. It must be called before CreateRoom/JoinRoom so peers on other
+// machines learn the real LAN and public (STUN) addresses to punch through to.
+func (m *Manager) SetSelfAddress(localAddr, publicAddr string, nat protocol.NATType) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.selfLocalAddr = localAddr
+	m.selfPublicAddr = publicAddr
+	m.selfNAT = nat
+}
+
 // NewWithSignaler returns a room manager whose control messages travel through
 // sig. A nil sig falls back to a private in-memory network.
 func NewWithSignaler(sig Signaler) *Manager {
@@ -179,7 +197,7 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 		return protocol.PeerInfo{}, fmt.Errorf("room: install room key: %w", err)
 	}
 
-	self := newSelfPeer(true)
+	self := m.newSelfPeer(true)
 	self.JoinOrder = 1
 	lobby := lobbyRoomID(roomID)
 	if err := joinWithRetry(ctx, m.signaler, lobby, self, m.retryAttempts, m.retryBase, m.retryMax); err != nil {
@@ -195,8 +213,11 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	m.peers = map[string]protocol.PeerInfo{self.ID: self}
 	m.files = nil
 	m.nextJoinOrder = self.JoinOrder
+	m.secret = secret
+	m.security = provider
 	m.mu.Unlock()
 
+	m.pushSignalerSecurity(provider)
 	m.startLoops(ctx)
 	return self, nil
 }
@@ -233,7 +254,7 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 		return currentSelf, currentRoster, nil
 	}
 
-	self := newSelfPeer(false)
+	self := m.newSelfPeer(false)
 	// The handshake below reads the inbound stream itself, so stop any loops
 	// left over from an earlier membership; they are restarted after the join.
 	m.stopLoops()
@@ -290,6 +311,12 @@ func (m *Manager) LeaveRoom(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	// Stop the receive/heartbeat/acceptor loops first: a coordinator that is
+	// blocked in AcceptStream must release the waiting-room stream so the next
+	// newcomer is served by the promoted successor instead of being stolen and
+	// dropped by the departing peer.
+	m.stopLoops()
 
 	m.mu.Lock()
 	if m.roomID == "" {
@@ -970,15 +997,21 @@ func snapshotPeers(peers map[string]protocol.PeerInfo) []protocol.PeerInfo {
 	return out
 }
 
-func newSelfPeer(coordinator bool) protocol.PeerInfo {
+func (m *Manager) newSelfPeer(coordinator bool) protocol.PeerInfo {
 	now := time.Now().UTC()
 	name, err := os.Hostname()
 	if err != nil || name == "" {
 		name = "unknown"
 	}
+	m.mu.RLock()
+	localAddr, publicAddr, nat := m.selfLocalAddr, m.selfPublicAddr, m.selfNAT
+	m.mu.RUnlock()
 	return protocol.PeerInfo{
 		ID:          newPeerID(),
 		Name:        name,
+		Addr:        publicAddr,
+		LocalAddr:   localAddr,
+		NAT:         nat,
 		Coordinator: coordinator,
 		Status:      protocol.PeerOnline,
 		JoinedAt:    now,
@@ -1053,7 +1086,18 @@ func (m *Manager) lobbyHandshake(ctx context.Context, roomID, secret string) err
 		m.security = out.provider
 		m.secret = secret
 		m.mu.Unlock()
+		m.pushSignalerSecurity(out.provider)
 		return nil
+	}
+}
+
+// pushSignalerSecurity hands the room key to signalers that encrypt pair-room
+// frames (the relay signaler). In-process signalers ignore it.
+func (m *Manager) pushSignalerSecurity(provider protocol.SecurityProvider) {
+	if setter, ok := m.signaler.(interface {
+		SetSecurityProvider(protocol.SecurityProvider)
+	}); ok {
+		setter.SetSecurityProvider(provider)
 	}
 }
 
@@ -1101,15 +1145,36 @@ func (m *Manager) lobbyAcceptorLoop(ctx context.Context) {
 		roomID := m.roomID
 		coordinator := m.self.ID != "" && m.coordinatorID == m.self.ID
 		m.mu.RUnlock()
+
+		// Wait until this peer is (or becomes) the coordinator. A successor may
+		// be promoted long after startLoops, so the loop must not exit merely
+		// because it is not the coordinator yet.
 		if !coordinator || roomID == "" {
-			return
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
 		}
 
 		stream, err := streams.AcceptStream(ctx, lobbyRoomID(roomID))
 		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return
+			}
+			// Transient (e.g. relay room contention): retry shortly.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
 		}
-		go m.runLobbyResponder(ctx, stream)
+		// Serve the handshake inline: the relay "#pake" stream room holds a
+		// single 2-peer pair, so the accept loop must not dial it again until
+		// this handshake is finished.
+		m.runLobbyResponder(ctx, stream)
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -92,6 +93,8 @@ type Config struct {
 type Node struct {
 	relayAddr  string
 	listenAddr string
+	relayMode  bool
+	partDir    string
 	addrs      *AddrRegistry
 
 	roomID string
@@ -121,23 +124,41 @@ type Node struct {
 
 // NewNode creates a Node. Call Create or Join to start it.
 func NewNode(cfg Config) *Node {
+	// A nil Signaler means relay mode: the control plane and PAKE handshake
+	// travel over the croc relay (cfg.RelayAddr) via tcp.ConnectToTCPServer, so
+	// peers on separate machines can form a room. An explicit Signaler keeps the
+	// in-process LocalNetwork used by tests.
+	relayMode := cfg.Signaler == nil
 	var mgr *room.Manager
 	if cfg.Signaler != nil {
 		mgr = room.NewWithSignaler(cfg.Signaler)
 	} else {
-		mgr = room.New(cfg.RelayAddr)
+		mgr = room.NewWithRelayDialer(cfg.RelayAddr, transport.NewCrocRelayDialer())
 	}
 	if cfg.HeartbeatInterval > 0 || cfg.PeerTimeout > 0 {
 		mgr.SetLiveness(cfg.HeartbeatInterval, cfg.PeerTimeout)
+	}
+
+	chunks := chunker.New()
+	// Each Node gets its own part directory. In production every peer is a
+	// separate process with its own temp dir, but in-process E2E runs several
+	// Nodes at once; the .part path is derived only from the file ID, so a
+	// shared default directory would make two downloaders truncate/write the
+	// same file and corrupt each other's chunks.
+	partDir, _ := os.MkdirTemp("", "croc-p2p-parts-")
+	if partDir != "" {
+		chunks.SetPartDir(partDir)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Node{
 		relayAddr:  cfg.RelayAddr,
 		listenAddr: cfg.ListenAddr,
+		relayMode:  relayMode,
+		partDir:    partDir,
 		addrs:      cfg.Addrs,
 		room:       mgr,
-		chunks:     chunker.New(),
+		chunks:     chunks,
 		ctx:        ctx,
 		cancel:     cancel,
 		files:      make(map[string]protocol.FileMeta),
@@ -149,11 +170,17 @@ func NewNode(cfg Config) *Node {
 
 // Create creates a room and becomes its first coordinator.
 func (n *Node) Create(ctx context.Context, roomID, secret string) (protocol.PeerInfo, error) {
-	peer, err := n.room.CreateRoom(ctx, roomID, secret)
-	if err != nil {
+	if err := n.prepareTransport(ctx, roomID); err != nil {
+		_ = n.room.Close()
 		return protocol.PeerInfo{}, err
 	}
-	if err := n.startPlane(roomID, peer.ID); err != nil {
+	peer, err := n.room.CreateRoom(ctx, roomID, secret)
+	if err != nil {
+		_ = n.room.Close()
+		return protocol.PeerInfo{}, err
+	}
+	n.roomID, n.selfID = roomID, peer.ID
+	if err := n.attachPlane(peer); err != nil {
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, err
 	}
@@ -162,43 +189,83 @@ func (n *Node) Create(ctx context.Context, roomID, secret string) (protocol.Peer
 
 // Join joins an existing room via the PAKE handshake.
 func (n *Node) Join(ctx context.Context, roomID, secret string) (protocol.PeerInfo, []protocol.PeerInfo, error) {
-	peer, roster, err := n.room.JoinRoom(ctx, roomID, secret)
-	if err != nil {
+	if err := n.prepareTransport(ctx, roomID); err != nil {
+		_ = n.room.Close()
 		return protocol.PeerInfo{}, nil, err
 	}
-	if err := n.startPlane(roomID, peer.ID); err != nil {
+	peer, roster, err := n.room.JoinRoom(ctx, roomID, secret)
+	if err != nil {
+		_ = n.room.Close()
+		return protocol.PeerInfo{}, nil, err
+	}
+	n.roomID, n.selfID = roomID, peer.ID
+	if err := n.attachPlane(peer); err != nil {
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, nil, err
 	}
 	return peer, roster, nil
 }
 
-// startPlane brings up the encrypted data plane and subscribes to swarm events.
-func (n *Node) startPlane(roomID, selfID string) error {
-	n.roomID, n.selfID = roomID, selfID
+// prepareTransport binds the QUIC listener and records this peer's real LAN and
+// public (STUN) addresses on the room manager, so they are included in the
+// JOIN/PEER_LIST envelopes before any peer tries to reach us. It runs before
+// CreateRoom/JoinRoom because the coordinator needs our addresses while it
+// answers the JOIN.
+func (n *Node) prepareTransport(ctx context.Context, roomID string) error {
+	tr := transport.New()
+	tr.RelayAddr = n.relayAddr
+	tr.RoomID = roomID
+	if n.listenAddr != "" {
+		tr.ListenAddr = n.listenAddr
+	}
+	if err := tr.Listen(); err != nil {
+		return fmt.Errorf("p2p: start data plane listener: %w", err)
+	}
+	n.transport = tr
 
+	local := ""
+	if addr := tr.LocalAddr(); addr != nil {
+		local = addr.String()
+	}
+
+	public := ""
+	nat := protocol.NATLAN
+	if n.relayMode {
+		// Real multi-machine deployment: discover the STUN public mapping so
+		// peers can hole-punch directly, and record the detected NAT strategy.
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		addr, typ, err := tr.PublicAddr(pctx)
+		cancel()
+		if err == nil && addr != nil {
+			public = addr.String()
+			nat = typ
+		} else if local == "" {
+			nat = protocol.NATUnknown
+		}
+	}
+	n.room.SetSelfAddress(local, public, nat)
+	return nil
+}
+
+// attachPlane brings up the encrypted data plane and subscribes to swarm events
+// once the room (and its room key) exists.
+func (n *Node) attachPlane(peer protocol.PeerInfo) error {
 	provider := n.room.SecurityProvider()
 	if provider == nil {
 		return fmt.Errorf("p2p: room has no security provider: %w", protocol.ErrUnauthorized)
 	}
 
-	tr := transport.New()
-	tr.RelayAddr = n.relayAddr
-	tr.RoomID = roomID
-	tr.SelfID = selfID
+	tr := n.transport
+	if tr == nil {
+		return fmt.Errorf("p2p: transport not prepared: %w", protocol.ErrP2PUnavailable)
+	}
+	tr.SelfID = peer.ID
 	tr.Security = provider
-	if n.listenAddr != "" {
-		tr.ListenAddr = n.listenAddr
-	}
-	if err := tr.Listen(); err != nil {
-		return fmt.Errorf("p2p: start data plane: %w", err)
-	}
-	n.transport = tr
 	if addr := tr.LocalAddr(); addr != nil {
-		n.addrs.Set(selfID, addr.String())
+		n.addrs.Set(peer.ID, addr.String())
 	}
 
-	n.chunks.SetIdentity(roomID, selfID)
+	n.chunks.SetIdentity(n.roomID, peer.ID)
 	n.chunks.SetFetcher(n.fetchChunk)
 	n.chunks.SetOnHave(n.onHave)
 	n.unsubscribe = n.room.Subscribe(n.onControl)
@@ -497,12 +564,23 @@ func (n *Node) fetchChunk(ctx context.Context, source protocol.PeerInfo, req pro
 	}, nil
 }
 
-// acceptLoop serves inbound encrypted PeerConns.
+// acceptLoop serves inbound encrypted PeerConns. A single aborted transfer (a
+// client that disconnects during the QUIC/TLS/hello handshake) must not take
+// the seeder offline for everyone, so per-connection errors are tolerated until
+// the node itself is shutting down.
 func (n *Node) acceptLoop() {
 	for {
 		conn, err := n.transport.AcceptPeerConn(n.ctx)
 		if err != nil {
-			return
+			if n.ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-n.ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
 		}
 		n.wg.Add(1)
 		go func() {
@@ -532,6 +610,14 @@ func (n *Node) serveChunk(conn protocol.PeerConn) {
 		resp.SHA256 = hex.EncodeToString(sum[:])
 	}
 	_ = writeFrame(conn, resp)
+
+	// Wait for the peer to read the response and close its side before tearing
+	// the connection down. Closing immediately (QUIC CloseWithError) would abort
+	// any response bytes still in flight, surfacing to the client as
+	// "Application error 0x0 (remote): closed".
+	timer := time.AfterFunc(5*time.Second, func() { _ = conn.Close() })
+	_, _ = io.Copy(io.Discard, conn)
+	timer.Stop()
 }
 
 // writeFrame writes a length-prefixed JSON frame.
@@ -582,6 +668,9 @@ func (n *Node) Close() error {
 		n.wg.Wait()
 		if err := n.chunks.Close(); err != nil {
 			n.closeErr = err
+		}
+		if n.partDir != "" {
+			_ = os.RemoveAll(n.partDir)
 		}
 		if err := n.room.Close(); err != nil && n.closeErr == nil {
 			n.closeErr = err
