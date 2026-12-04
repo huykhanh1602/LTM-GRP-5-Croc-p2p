@@ -38,6 +38,13 @@ const (
 
 	defaultWorkers      = 8
 	defaultPeerInflight = 4
+
+	// Limits for peer announcements that arrive before the file is registered
+	// (see pendingFile). They bound memory because the data comes from the network.
+	maxPendingFiles        = 64
+	maxPendingPeersPerFile = 256
+	maxPendingBitfield     = 1 << 20 // raw bytes, ~8M chunks
+	maxPendingHaves        = 4096    // HAVE indices kept per peer
 )
 
 // FetchFunc fetches one chunk from a source peer. It is implemented by the
@@ -56,6 +63,8 @@ var _ protocol.ChunkManager = (*Manager)(nil)
 type Manager struct {
 	mu           sync.RWMutex
 	files        map[string]*fileState
+	pending      map[string]*pendingFile // peer announcements for files not registered yet
+	pendingSeq   uint64
 	fetch        FetchFunc
 	workers      int
 	peerInflight int
@@ -79,10 +88,27 @@ type fileState struct {
 	peers map[string]*bitset.BitSet // last known bitfield of each remote peer
 }
 
+// pendingFile holds what peers told us about a file before we knew its metadata
+// (BITFIELD_UPDATE normally arrives before the user starts a download). The
+// bitfield size can only be validated once NumChunks is known, so the raw bytes
+// are kept and decoded by ensureState.
+type pendingFile struct {
+	seq   uint64 // insertion order, used to evict the oldest file
+	peers map[string]*pendingPeer
+}
+
+// pendingPeer is the latest bitfield of a peer plus the HAVE indices received
+// after it, in arrival order.
+type pendingPeer struct {
+	raw   []byte
+	haves []uint32
+}
+
 // New returns a chunk manager with a modest download worker pool.
 func New() *Manager {
 	return &Manager{
 		files:        make(map[string]*fileState),
+		pending:      make(map[string]*pendingFile),
 		workers:      defaultWorkers,
 		peerInflight: defaultPeerInflight,
 	}
@@ -399,42 +425,81 @@ func (m *Manager) AssembleFile(fileID, outputPath string) (err error) {
 // SetPeerBitfield records the bitfield a peer sent (from BITFIELD_UPDATE or the
 // first message on a direct connection). The raw bytes are validated against the
 // file's chunk count before being decoded.
+//
+// If the file is not registered yet the bitfield is buffered (bounded) and
+// applied, after the same validation, when the file is registered or downloaded.
 func (m *Manager) SetPeerBitfield(fileID, peerID string, raw []byte) error {
-	state, err := m.state(fileID)
-	if err != nil {
-		return err
-	}
 	if peerID == "" {
 		return fmt.Errorf("chunker: empty peer id: %w", protocol.ErrInvalidMessage)
 	}
+	m.mu.Lock()
+	state, ok := m.files[fileID]
+	if !ok {
+		defer m.mu.Unlock()
+		if fileID == "" {
+			return fmt.Errorf("chunker: empty file id: %w", protocol.ErrInvalidMessage)
+		}
+		if len(raw) < 8 || len(raw) > maxPendingBitfield {
+			return fmt.Errorf("chunker: bitfield of %d bytes: %w", len(raw), protocol.ErrInvalidMessage)
+		}
+		if pp := m.pendingPeerLocked(fileID, peerID); pp != nil {
+			pp.raw = append([]byte(nil), raw...)
+			pp.haves = nil // the new bitfield supersedes earlier HAVEs
+		}
+		return nil
+	}
+	m.mu.Unlock()
 
-	// MarshalBinary layout: 8-byte length followed by the 64-bit words. Reject
-	// anything larger than that before asking bitset to allocate for it.
-	words := (int(state.meta.NumChunks) + 63) / 64
-	if len(raw) < 8 || len(raw) > 8+8*words {
-		return fmt.Errorf("chunker: bitfield of %d bytes for %d chunks: %w", len(raw), state.meta.NumChunks, protocol.ErrInvalidMessage)
+	bs, err := decodePeerBitfield(state.meta.NumChunks, peerID, raw)
+	if err != nil {
+		return err
 	}
-	bs := bitset.New(0)
-	if err := bs.UnmarshalBinary(raw); err != nil {
-		return fmt.Errorf("chunker: decode bitfield from %s: %v: %w", peerID, err, protocol.ErrInvalidMessage)
-	}
-	if bs.Len() != uint(state.meta.NumChunks) {
-		return fmt.Errorf("chunker: bitfield from %s covers %d chunks, want %d: %w", peerID, bs.Len(), state.meta.NumChunks, protocol.ErrInvalidMessage)
-	}
-
 	state.mu.Lock()
 	state.peers[peerID] = bs
 	state.mu.Unlock()
 	return nil
 }
 
-// MarkPeerHas records a HAVE(index) announcement from a peer.
-func (m *Manager) MarkPeerHas(fileID, peerID string, index uint32) error {
-	state, err := m.state(fileID)
-	if err != nil {
-		return err
+// decodePeerBitfield validates and decodes a peer bitfield for a file with
+// numChunks chunks. MarshalBinary layout: 8-byte length followed by the 64-bit
+// words; anything larger is rejected before bitset is asked to allocate for it.
+func decodePeerBitfield(numChunks uint32, peerID string, raw []byte) (*bitset.BitSet, error) {
+	words := (int(numChunks) + 63) / 64
+	if len(raw) < 8 || len(raw) > 8+8*words {
+		return nil, fmt.Errorf("chunker: bitfield of %d bytes for %d chunks: %w", len(raw), numChunks, protocol.ErrInvalidMessage)
 	}
-	if peerID == "" || index >= state.meta.NumChunks {
+	bs := bitset.New(0)
+	if err := bs.UnmarshalBinary(raw); err != nil {
+		return nil, fmt.Errorf("chunker: decode bitfield from %s: %v: %w", peerID, err, protocol.ErrInvalidMessage)
+	}
+	if bs.Len() != uint(numChunks) {
+		return nil, fmt.Errorf("chunker: bitfield from %s covers %d chunks, want %d: %w", peerID, bs.Len(), numChunks, protocol.ErrInvalidMessage)
+	}
+	return bs, nil
+}
+
+// MarkPeerHas records a HAVE(index) announcement from a peer. For a file that is
+// not registered yet the announcement is buffered like SetPeerBitfield.
+func (m *Manager) MarkPeerHas(fileID, peerID string, index uint32) error {
+	if peerID == "" {
+		return fmt.Errorf("chunker: invalid HAVE %q/%d: %w", peerID, index, protocol.ErrInvalidMessage)
+	}
+	m.mu.Lock()
+	state, ok := m.files[fileID]
+	if !ok {
+		defer m.mu.Unlock()
+		if fileID == "" {
+			return fmt.Errorf("chunker: empty file id: %w", protocol.ErrInvalidMessage)
+		}
+		// The chunk count is unknown, so the index is range-checked on apply.
+		if pp := m.pendingPeerLocked(fileID, peerID); pp != nil && len(pp.haves) < maxPendingHaves {
+			pp.haves = append(pp.haves, index)
+		}
+		return nil
+	}
+	m.mu.Unlock()
+
+	if index >= state.meta.NumChunks {
 		return fmt.Errorf("chunker: invalid HAVE %q/%d: %w", peerID, index, protocol.ErrInvalidMessage)
 	}
 	state.mu.Lock()
@@ -448,14 +513,90 @@ func (m *Manager) MarkPeerHas(fileID, peerID string, index uint32) error {
 	return nil
 }
 
+// pendingPeerLocked returns the buffer slot for (fileID, peerID), creating it
+// within the limits, or nil when a limit is hit (the announcement is dropped; the
+// next full bitfield from that peer repairs it). m.mu must be held for writing.
+func (m *Manager) pendingPeerLocked(fileID, peerID string) *pendingPeer {
+	if m.pending == nil {
+		m.pending = make(map[string]*pendingFile)
+	}
+	pf := m.pending[fileID]
+	if pf == nil {
+		if len(m.pending) >= maxPendingFiles {
+			m.evictOldestPendingLocked()
+		}
+		m.pendingSeq++
+		pf = &pendingFile{seq: m.pendingSeq, peers: make(map[string]*pendingPeer)}
+		m.pending[fileID] = pf
+	}
+	pp := pf.peers[peerID]
+	if pp == nil {
+		if len(pf.peers) >= maxPendingPeersPerFile {
+			return nil
+		}
+		pp = &pendingPeer{}
+		pf.peers[peerID] = pp
+	}
+	return pp
+}
+
+func (m *Manager) evictOldestPendingLocked() {
+	var oldestID string
+	var oldest uint64
+	for id, pf := range m.pending {
+		if oldestID == "" || pf.seq < oldest {
+			oldestID, oldest = id, pf.seq
+		}
+	}
+	delete(m.pending, oldestID)
+}
+
+// applyPendingLocked moves buffered announcements for a just-created file into
+// its state. Invalid entries (wrong size for this file) are dropped silently:
+// they come from the network and must not fail the download. state is not yet
+// visible to other goroutines, but m.mu is held by the caller anyway.
+func (m *Manager) applyPendingLocked(state *fileState) {
+	pf := m.pending[state.meta.ID]
+	if pf == nil {
+		return
+	}
+	delete(m.pending, state.meta.ID)
+	for peerID, pp := range pf.peers {
+		var bs *bitset.BitSet
+		if pp.raw != nil {
+			if decoded, err := decodePeerBitfield(state.meta.NumChunks, peerID, pp.raw); err == nil {
+				bs = decoded
+			}
+		}
+		for _, idx := range pp.haves {
+			if idx >= state.meta.NumChunks {
+				continue
+			}
+			if bs == nil {
+				bs = bitset.New(uint(state.meta.NumChunks))
+			}
+			bs.Set(uint(idx))
+		}
+		if bs != nil {
+			state.peers[peerID] = bs
+		}
+	}
+}
+
 // RemovePeer forgets a peer's bitfield for every file (peer left or went offline).
 func (m *Manager) RemovePeer(peerID string) {
-	m.mu.RLock()
+	m.mu.Lock()
 	states := make([]*fileState, 0, len(m.files))
 	for _, state := range m.files {
 		states = append(states, state)
 	}
-	m.mu.RUnlock()
+	for id, pf := range m.pending {
+		delete(pf.peers, peerID)
+		if len(pf.peers) == 0 {
+			delete(m.pending, id)
+		}
+	}
+	m.mu.Unlock()
 
 	for _, state := range states {
 		state.mu.Lock()
@@ -575,6 +716,7 @@ func (m *Manager) ensureState(meta protocol.FileMeta) (*fileState, error) {
 		bits:  bitset.New(uint(meta.NumChunks)),
 		peers: make(map[string]*bitset.BitSet),
 	}
+	m.applyPendingLocked(state)
 	m.files[meta.ID] = state
 	return state, nil
 }
