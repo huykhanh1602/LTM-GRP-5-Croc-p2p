@@ -1,9 +1,13 @@
 # Build artifacts
 /croc-p2p
 /croc-p2p.exe
+/croc-p2p-desktop
+/croc-p2p-desktop.exe
 /bin/
 /dist/
+/release/
 *.exe
+*.zip
 *.test
 *.out
 *.prof
@@ -23,6 +27,11 @@ go.work.sum
 !.env.example
 *.pem
 *.key
+
+# Frontend dependencies / build output / Wails generated bindings
+/frontend/node_modules/
+/frontend/dist/
+/frontend/wailsjs/
 
 # IDE / editors
 .idea/

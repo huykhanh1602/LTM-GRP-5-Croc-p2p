@@ -1,0 +1,120 @@
+name: release
+
+on:
+    push:
+        tags:
+            - "v*"
+
+permissions:
+    contents: write
+
+concurrency:
+    group: release-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    build:
+        name: ${{ matrix.name }}
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - name: windows-amd64
+                      os: windows-latest
+                      goarch: amd64
+                    - name: linux-amd64
+                      os: ubuntu-22.04
+                      goarch: amd64
+                    - name: macos-arm64
+                      os: macos-14
+                      goarch: arm64
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Go
+              uses: actions/setup-go@v5
+              with:
+                  go-version-file: go.mod
+                  cache: true
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: "20"
+                  cache: npm
+                  cache-dependency-path: frontend/package-lock.json
+
+            - name: Install frontend dependencies
+              working-directory: frontend
+              run: npm ci
+
+            - name: Build frontend bundle (embedded via go:embed)
+              working-directory: frontend
+              run: npm run build
+
+            - name: Install Linux GUI dependencies (GTK3 + WebKit2GTK)
+              if: runner.os == 'Linux'
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends \
+                    build-essential pkg-config \
+                    libgtk-3-dev libwebkit2gtk-4.0-dev
+
+            - name: Build desktop + CLI (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              env:
+                  GOARCH: ${{ matrix.goarch }}
+                  CGO_ENABLED: "1"
+              run: |
+                  New-Item -ItemType Directory -Force build | Out-Null
+                  go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o build/croc-p2p-desktop.exe ./desktop
+                  go build -ldflags "-w -s" -o build/croc-p2p.exe ./cmd/croc-p2p
+                  Compress-Archive -Path build/croc-p2p-desktop.exe, build/croc-p2p.exe, README.md `
+                    -DestinationPath "build/croc-p2p-$env:GITHUB_REF_NAME-windows-amd64.zip" -Force
+
+            - name: Build desktop + CLI (Linux)
+              if: runner.os == 'Linux'
+              shell: bash
+              env:
+                  GOARCH: ${{ matrix.goarch }}
+                  CGO_ENABLED: "1"
+              run: |
+                  set -euo pipefail
+                  mkdir -p build
+                  go build -tags "desktop,production" -ldflags "-w -s" -o build/croc-p2p-desktop ./desktop
+                  go build -ldflags "-w -s" -o build/croc-p2p ./cmd/croc-p2p
+                  zip -j "build/croc-p2p-${GITHUB_REF_NAME}-linux-amd64.zip" \
+                    build/croc-p2p-desktop build/croc-p2p README.md
+
+            - name: Build desktop + CLI (macOS)
+              if: runner.os == 'macOS'
+              shell: bash
+              env:
+                  GOARCH: ${{ matrix.goarch }}
+                  CGO_ENABLED: "1"
+              run: |
+                  set -euo pipefail
+                  mkdir -p build
+                  go build -tags "desktop,production" -ldflags "-w -s" -o build/croc-p2p-desktop ./desktop
+                  go build -ldflags "-w -s" -o build/croc-p2p ./cmd/croc-p2p
+                  zip -j "build/croc-p2p-${GITHUB_REF_NAME}-macos-arm64.zip" \
+                    build/croc-p2p-desktop build/croc-p2p README.md
+
+            - name: Upload packaged build as workflow artifact
+              uses: actions/upload-artifact@v4
+              with:
+                  name: croc-p2p-${{ matrix.name }}
+                  path: build/*.zip
+                  if-no-files-found: error
+
+            - name: Publish to GitHub Release
+              uses: softprops/action-gh-release@v2
+              with:
+                  files: build/*.zip
+                  name: croc-p2p ${{ github.ref_name }}
+                  generate_release_notes: true
+                  fail_on_unmatched_files: true

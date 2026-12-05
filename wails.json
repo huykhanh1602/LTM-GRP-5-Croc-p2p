@@ -1,0 +1,14 @@
+{
+    "$schema": "https://wails.io/schemas/config.v2.json",
+    "name": "croc-p2p",
+    "outputfilename": "croc-p2p-desktop",
+    "assetdir": "./frontend/dist",
+    "wailsjsdir": "./frontend/wailsjs",
+    "frontend:install": "npm install",
+    "frontend:build": "npm run build",
+    "frontend:dev:watcher": "npm run dev",
+    "frontend:dev:serverUrl": "auto",
+    "author": {
+        "name": "Nhom 5 - INT3304"
+    }
+}

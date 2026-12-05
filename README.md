@@ -463,3 +463,55 @@ Các unit test module nằm trong từng package: `internal/room/*_test.go`
   bầu chọn dựa trên `JoinOrder` + `Term` đảm bảo hội tụ về một leader mới.
 - **Chịu lỗi:** tải swarm giữ tiến độ trong bitfield nên có thể tải tiếp sau khi
   nguồn mới tham gia; scheduler loại peer xấu nhưng vẫn hoàn tất phần còn lại.
+
+---
+
+## 9. Giao diện Desktop (Wails + React)
+
+Bản desktop dùng **Wails v2** bọc đúng `p2p.Node` của CLI, nên backend không bị
+nhân bản logic. Đặc tả giao diện (bố cục qBittorrent-style, token màu, typography,
+contract binding) nằm trong [`DESIGN.md`](DESIGN.md).
+
+```text
+desktop/
+├── app.go     # App bindings: CreateRoom/JoinRoom/ShareFiles/StartDownload...
+│              # + ticker swarm:progress 150ms và swarm:chunkmap 500ms
+└── main.go    # wails.Run: 960x640, MinWidth 800, MinHeight 540, embed frontend/dist
+frontend/
+├── src/store/    # Zustand: session, transfer (150ms), bitfield (500ms), ui
+├── src/components/ # TopToolbar, Sidebar, TransferTable, Inspector (Peers/Chunks/General)
+└── src/lib/bridge.ts # cầu nối window.go.main.App + mock backend cho browser preview
+```
+
+Hai nhịp cập nhật tách biệt để 150ms tick không re-render toàn app:
+
+- **150ms** — `swarm:progress`: mỗi dòng bảng tự vẽ thanh tiến trình và các cột số
+  bằng `ref` + `transform: scaleX()` ngoài React; chỉ sub-store `transfer` nhận tick.
+- **500ms** — `swarm:chunkmap`: chỉ stream khi tab **Chunks** đang mở
+  (`WatchChunks`/`UnwatchChunks`), vẽ lưới bitfield bằng `<canvas>`.
+
+### Lệnh chạy
+
+> `frontend/dist` **không được commit** (đã ignore) nhưng lại là nguồn `go:embed`,
+> nên bắt buộc `npm run build` trước mọi lệnh `go build` của package `desktop`.
+
+```bash
+# 1. Build frontend rồi build binary desktop (frontend/dist được nhúng vào exe)
+cd frontend && npm install && npm run build
+cd ..
+
+# 2. Binary Windows chuẩn của Wails (tags desktop,production + windowsgui)
+go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o croc-p2p-desktop.exe ./desktop
+
+# 3. Chạy app
+./croc-p2p-desktop.exe
+
+# Xem trước giao diện trên browser (mock backend, có swarm demo ảo)
+cd frontend && npm run dev
+
+# Nếu đã cài Wails CLI: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+wails dev
+```
+
+Biến môi trường `CROC_P2P_RELAY` cho phép đổi relay khỏi mặc định
+`croc.schollz.com:9009`.
