@@ -164,6 +164,18 @@ type ChunkData struct {
 	SenderID string `json:"sender_id"`
 }
 
+// JoinPayload is the authenticated body of a JOIN control message.
+//
+// AuthToken is an HMAC-SHA256 over roomID + ":" + peer.ID keyed with the room's
+// RoomKey. Because RoomKey is only handed out over a successful PAKE exchange,
+// a valid AuthToken proves the sender actually completed the handshake. A peer
+// that injects a bare JOIN into the waiting room cannot forge it and is refused
+// by the coordinator.
+type JoinPayload struct {
+	Peer      *PeerInfo `json:"peer,omitempty"`
+	AuthToken []byte    `json:"auth_token,omitempty"`
+}
+
 // ControlMessage is the single envelope used on the signaling/control plane.
 // Only the fields relevant to Type are populated; the rest stay nil/zero.
 type ControlMessage struct {
@@ -178,6 +190,7 @@ type ControlMessage struct {
 	Seq       uint64          `json:"seq"`
 	Timestamp time.Time       `json:"timestamp"`
 	Peer      *PeerInfo       `json:"peer,omitempty"`
+	Join      *JoinPayload    `json:"join,omitempty"`
 	Peers     []PeerInfo      `json:"peers,omitempty"`
 	File      *FileMeta       `json:"file,omitempty"`
 	Files     []FileMeta      `json:"files,omitempty"`

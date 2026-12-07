@@ -166,6 +166,30 @@ func (p *PAKESecurityProvider) RoomKey() []byte {
 	return append([]byte(nil), p.roomKey...)
 }
 
+// SignJoin returns an HMAC-SHA256 over roomID + ":" + peerID keyed with the
+// room key. Every member derives it from the same PAKE-shared RoomKey, so a
+// matching token proves the sender completed the handshake and holds the key.
+func (p *PAKESecurityProvider) SignJoin(roomID, peerID string) ([]byte, error) {
+	key := p.RoomKey()
+	if len(key) == 0 {
+		return nil, fmt.Errorf("security: room key not installed: %w", protocol.ErrUnauthorized)
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(roomID + ":" + peerID))
+	return mac.Sum(nil), nil
+}
+
+// VerifyJoin reports whether token is the correct JOIN signature for peerID in
+// roomID. Missing or forged tokens return false. The comparison is constant
+// time to avoid leaking the expected MAC through timing.
+func (p *PAKESecurityProvider) VerifyJoin(roomID, peerID string, token []byte) bool {
+	expected, err := p.SignJoin(roomID, peerID)
+	if err != nil || len(token) != len(expected) {
+		return false
+	}
+	return hmac.Equal(expected, token)
+}
+
 func (p *PAKESecurityProvider) Fingerprint() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

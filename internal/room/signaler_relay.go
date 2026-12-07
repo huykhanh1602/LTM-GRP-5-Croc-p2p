@@ -352,7 +352,8 @@ func (s *relaySignaler) securityProvider() protocol.SecurityProvider {
 }
 
 // Join enters a relay room (defaults to "<roomID>#lobby" when roomID has no
-// '#' suffix) as self. Note: JOIN chưa xác thực (TODO Hoang, internal/security).
+// '#' suffix) as self. The JOIN control message that follows is authenticated
+// with an HMAC AuthToken (see JoinPayload) once the room key is installed.
 func (s *relaySignaler) Join(ctx context.Context, roomID string, self protocol.PeerInfo) error {
 	if err := ctx.Err(); err != nil {
 		return err

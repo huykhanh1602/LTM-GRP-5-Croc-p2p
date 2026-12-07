@@ -61,6 +61,45 @@ func TestJoinRoomRejectsWrongSecret(t *testing.T) {
 	}
 }
 
+// TestCoordinatorRejectsUnauthenticatedJoin proves that a JOIN injected straight
+// into the waiting room, without the PAKE-derived AuthToken, is refused by the
+// coordinator with protocol.ErrUnauthorized: the intruder is never added to the
+// roster and never receives a PEER_LIST.
+func TestCoordinatorRejectsUnauthenticatedJoin(t *testing.T) {
+	net, coord, _ := newTestRoom(t, "room-1")
+
+	// An intruder takes the second waiting-room slot but skips the PAKE
+	// handshake, so it never learns the room key.
+	intruder := NewWithSignaler(net.Signaler())
+	intruder.heartbeatInterval = time.Hour
+	t.Cleanup(func() { _ = intruder.Close() })
+
+	peer := testPeer("intruder")
+	if err := intruder.signaler.Join(context.Background(), lobbyRoomID("room-1"), peer); err != nil {
+		t.Fatalf("intruder join waiting room: %v", err)
+	}
+
+	// Forge a JOIN with a token the intruder cannot compute without the room key.
+	join := *protocol.NewControlMessage(protocol.MsgJoin, "room-1", peer.ID)
+	join.Peer = &peer
+	join.Join = &protocol.JoinPayload{Peer: &peer, AuthToken: []byte("forged-token")}
+	if err := intruder.signaler.SendRoom(context.Background(), lobbyRoomID("room-1"), join); err != nil {
+		t.Fatalf("intruder send JOIN: %v", err)
+	}
+
+	// The coordinator must answer with an ERROR that maps to ErrUnauthorized.
+	if _, err := intruder.waitForPeerList(context.Background(), 2*time.Second); !errors.Is(err, protocol.ErrUnauthorized) {
+		t.Fatalf("waitForPeerList after forged JOIN = %v; want protocol.ErrUnauthorized", err)
+	}
+
+	// The intruder must not appear in the coordinator's roster.
+	for _, p := range coord.Peers() {
+		if p.ID == peer.ID {
+			t.Fatalf("unauthenticated peer %q was added to the roster", peer.ID)
+		}
+	}
+}
+
 // TestLobbyControlFramesStayPlaintextUntilAuthenticated checks the frame codec
 // rule from requirement 1: lobby traffic is never sealed, so a peer that has no
 // room key yet can always decode it.

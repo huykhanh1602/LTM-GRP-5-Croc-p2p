@@ -274,8 +274,22 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 		return protocol.PeerInfo{}, nil, err
 	}
 
+	// Sign the JOIN with the freshly installed room key so the coordinator can
+	// prove we completed the PAKE handshake: AuthToken = HMAC-SHA256(RoomKey,
+	// roomID + ":" + peer.ID). A peer that never ran PAKE cannot compute it.
+	m.mu.RLock()
+	provider := m.security
+	m.mu.RUnlock()
+	if provider == nil {
+		return protocol.PeerInfo{}, nil, fmt.Errorf("room: JOIN before room key was installed: %w", protocol.ErrUnauthorized)
+	}
+	authToken, err := provider.SignJoin(roomID, self.ID)
+	if err != nil {
+		return protocol.PeerInfo{}, nil, fmt.Errorf("room: sign JOIN: %w", err)
+	}
 	join := protocol.NewControlMessage(protocol.MsgJoin, roomID, self.ID)
 	join.Peer = &self
+	join.Join = &protocol.JoinPayload{Peer: &self, AuthToken: authToken}
 	if err := m.signaler.SendRoom(ctx, lobby, *join); err != nil {
 		return protocol.PeerInfo{}, nil, fmt.Errorf("room: send JOIN: %w", err)
 	}
@@ -294,9 +308,6 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 
 	m.publishPeerEvents(peerEvents...)
 	notifyFileHandlers(addedFiles, fileHandlers)
-
-	// TODO(member-3): run the PAKE handshake (Hoang) before trusting the roster.
-	_ = secret
 
 	m.startLoops(ctx)
 	return joined, roster, nil

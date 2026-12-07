@@ -228,15 +228,46 @@ func (m *Manager) handlePong(msg protocol.ControlMessage) {
 
 // handleJoin accepts a newcomer. Only the coordinator answers JOIN, so the
 // roster has exactly one writer.
+//
+// A JOIN is honored only when it carries a valid AuthToken: an HMAC-SHA256 over
+// roomID + ":" + peer.ID keyed with the room's RoomKey. Since the room key is
+// only disclosed over a successful PAKE exchange, a peer that injects a bare
+// JOIN into the waiting room (or presents a forged token) fails this check and
+// is refused before it can touch the roster or trigger a PEER_LIST.
 func (m *Manager) handleJoin(msg protocol.ControlMessage) {
 	if msg.Peer == nil {
 		return
 	}
+
+	m.mu.RLock()
+	roomID, selfID := m.roomID, m.self.ID
+	isCoordinator := m.coordinatorID == m.self.ID
+	provider := m.security
+	m.mu.RUnlock()
+
+	if roomID == "" || msg.RoomID != roomID || !isCoordinator {
+		// Not the coordinator (or not our room): ignore.
+		return
+	}
+
+	var token []byte
+	if msg.Join != nil {
+		token = msg.Join.AuthToken
+	}
+	if provider == nil || !provider.VerifyJoin(roomID, msg.Peer.ID, token) {
+		// Missing or forged token: reject without adding the peer to the
+		// roster and without emitting a PEER_LIST.
+		reject := protocol.NewControlMessage(protocol.MsgError, roomID, selfID)
+		reject.Error = "unauthorized: invalid JOIN auth token"
+		_ = m.signaler.SendRoom(context.Background(), lobbyRoomID(roomID), *reject)
+		return
+	}
+
 	now := time.Now().UTC()
 
 	m.mu.Lock()
 	if m.roomID == "" || msg.RoomID != m.roomID || m.coordinatorID != m.self.ID {
-		// Not the coordinator (or not our room): ignore.
+		// Re-check: the roster may have changed while we verified the token.
 		m.mu.Unlock()
 		return
 	}
