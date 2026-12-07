@@ -73,7 +73,7 @@ jobs:
                   New-Item -ItemType Directory -Force build | Out-Null
                   go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o build/croc-p2p-desktop.exe ./desktop
                   go build -ldflags "-w -s" -o build/croc-p2p.exe ./cmd/croc-p2p
-                  Compress-Archive -Path build/croc-p2p-desktop.exe, build/croc-p2p.exe, README.md `
+                  Compress-Archive -Path build/croc-p2p-desktop.exe, build/croc-p2p.exe, HUONG_DAN_SU_DUNG.txt `
                     -DestinationPath "build/croc-p2p-$env:GITHUB_REF_NAME-windows-amd64.zip" -Force
 
             - name: Build desktop + CLI (Linux)
@@ -88,7 +88,7 @@ jobs:
                   go build -tags "desktop,production" -ldflags "-w -s" -o build/croc-p2p-desktop ./desktop
                   go build -ldflags "-w -s" -o build/croc-p2p ./cmd/croc-p2p
                   zip -j "build/croc-p2p-${GITHUB_REF_NAME}-linux-amd64.zip" \
-                    build/croc-p2p-desktop build/croc-p2p README.md
+                    build/croc-p2p-desktop build/croc-p2p HUONG_DAN_SU_DUNG.txt
 
             - name: Build desktop + CLI (macOS)
               if: runner.os == 'macOS'
@@ -102,7 +102,7 @@ jobs:
                   go build -tags "desktop,production" -ldflags "-w -s" -o build/croc-p2p-desktop ./desktop
                   go build -ldflags "-w -s" -o build/croc-p2p ./cmd/croc-p2p
                   zip -j "build/croc-p2p-${GITHUB_REF_NAME}-macos-arm64.zip" \
-                    build/croc-p2p-desktop build/croc-p2p README.md
+                    build/croc-p2p-desktop build/croc-p2p HUONG_DAN_SU_DUNG.txt
 
             - name: Upload packaged build as workflow artifact
               uses: actions/upload-artifact@v4

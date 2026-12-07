@@ -1,0 +1,34 @@
+CROC-P2P v1.0.1 - HUONG DAN SU DUNG NHANH
+==========================================
+
+Goi gom:
+  - croc-p2p-desktop.exe : Ung dung Desktop (Wails)
+  - croc-p2p.exe         : Cong cu dong lenh (CLI)
+
+1) GIAO DIEN DESKTOP
+   - Nhap dup croc-p2p-desktop.exe de mo ung dung.
+   - Tao phong: nhap Room ID + mat khau chia se, bam Create.
+   - Tham gia phong: nhap dung Room ID + mat khau, bam Join.
+   - Chia se tep: chon Share, tro toi tep can gui.
+   - Tai tep: chon tep trong danh sach roi Download.
+
+2) DONG LENH (CLI)
+   Tao phong (coordinator):
+     croc-p2p create --room demo --secret MATKHAU
+   Tham gia phong:
+     croc-p2p join --room demo --secret MATKHAU
+   Trong phien lam viec:
+     peers             Xem thanh vien phong
+     files             Liet ke tep da cong bo
+     share <path>      Chia se mot tep
+     get <name> [out]  Tai tep (da nguon)
+     exit              Roi phong va thoat
+   Xem phien ban:
+     croc-p2p version
+
+3) TUY CHON
+   --relay <addr>         Doi relay (mac dinh croc.schollz.com:9009)
+   CROC_P2P_RELAY=<addr>  Bien moi truong doi relay cho Desktop
+
+LUU Y: Moi nguoi trong cung phong phai dung cung Room ID va mat khau.
+Du lieu duoc ma hoa dau-cuoi (AES-256-GCM); relay chi lam kenh bat tay.
