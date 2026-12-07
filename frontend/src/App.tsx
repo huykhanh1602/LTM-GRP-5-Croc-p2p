@@ -8,7 +8,6 @@ import { useUiStore } from "./store/ui";
 
 export default function App() {
     useEffect(() => {
-        const sessoion;
         const session = useSessionStore.getState();
         const off = [
             subscribe("session:state", (room) => {
