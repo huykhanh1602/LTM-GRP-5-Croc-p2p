@@ -181,26 +181,31 @@ chứng chỉ TLS).
 
 ```text
 croc-p2p/
+├── app.go                     # Wails App bindings (package main ở root cho Wails)
+├── main.go                    # wails.Run: cấu hình cửa sổ + embed frontend/dist
 ├── cmd/
 │   └── croc-p2p/
 │       ├── main.go            # CLI: create / join / version + REPL tương tác
 │       └── e2e_test.go        # Bộ Full-Stack E2E test 3 node
+├── docs/                      # DESIGN, CHEATSHEET, hướng dẫn sử dụng, release notes
 ├── internal/
 │   ├── p2p/
 │   │   └── node.go            # Lắp ghép control + transport + chunker thành Node; truyền mảnh E2EE
+│   ├── logging/
+│   │   └── logging.go         # Logger ghi song song stderr + log.txt
 │   ├── room/
 │   │   ├── manager.go         # Logic phòng: thành viên, heartbeat, bầu chọn coordinator, PAKE
 │   │   ├── control.go         # Xử lý bản tin control (JOIN/PEER_LIST/PING/ELECT/LEAVE)
 │   │   ├── signaler.go        # Interface Signaler + StreamSignaler, retry waiting-room
 │   │   ├── signaler_relay.go  # Signaler trên croc relay (lobby/pake/pair rooms, keepalive filter)
 │   │   ├── signaler_local.go  # LocalNetwork trong bộ nhớ (dùng cho test)
+│   │   ├── croc_dialer.go     # RelayDialer croc (FrameConn) cho control plane
 │   │   └── *_test.go          # Unit test handshake/heartbeat/election/file/manager/signaler
 │   ├── security/
 │   │   ├── security.go        # PAKE (P-256) + HKDF + AES-256-GCM + key confirmation
 │   │   └── security_test.go
 │   ├── transport/
 │   │   ├── nat.go             # Discovery, STUN, QUIC hole punching, relay fallback, secureStream
-│   │   ├── relay_dialer.go    # Bộ dial croc relay (FrameConn) dùng cho control plane
 │   │   └── nat_test.go
 │   └── chunker/
 │       ├── swarm.go           # 512 KiB chunk, bitfield, lưu đĩa, SHA-256, lắp ráp tệp
@@ -470,13 +475,13 @@ Các unit test module nằm trong từng package: `internal/room/*_test.go`
 
 Bản desktop dùng **Wails v2** bọc đúng `p2p.Node` của CLI, nên backend không bị
 nhân bản logic. Đặc tả giao diện (bố cục qBittorrent-style, token màu, typography,
-contract binding) nằm trong [`DESIGN.md`](DESIGN.md).
+contract binding) nằm trong [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ```text
-desktop/
-├── app.go     # App bindings: CreateRoom/JoinRoom/ShareFiles/StartDownload...
-│              # + ticker swarm:progress 150ms và swarm:chunkmap 500ms
-└── main.go    # wails.Run: 960x640, MinWidth 800, MinHeight 540, embed frontend/dist
+app.go           # App bindings: CreateRoom/JoinRoom/ShareFiles/StartDownload...
+                 # + ticker swarm:progress 150ms và swarm:chunkmap 500ms
+main.go          # wails.Run: 960x640, MinWidth 800, MinHeight 540, embed frontend/dist
+cmd/croc-p2p/    # CLI + REPL (main.go)
 frontend/
 ├── src/store/    # Zustand: session, transfer (150ms), bitfield (500ms), ui
 ├── src/components/ # TopToolbar, Sidebar, TransferTable, Inspector (Peers/Chunks/General)
@@ -492,16 +497,20 @@ Hai nhịp cập nhật tách biệt để 150ms tick không re-render toàn app
 
 ### Lệnh chạy
 
-> `frontend/dist` **không được commit** (đã ignore) nhưng lại là nguồn `go:embed`,
-> nên bắt buộc `npm run build` trước mọi lệnh `go build` của package `desktop`.
+> Repo có sẵn `frontend/dist/.gitkeep` nên `go build ./...` / `go test ./...` chạy được
+> ngay sau khi clone; asset thật trong `frontend/dist` (đã ignore) chỉ được tạo khi
+> chạy `npm run build` (cần cho bản desktop đầy đủ UI).
 
 ```bash
 # 1. Build frontend rồi build binary desktop (frontend/dist được nhúng vào exe)
 cd frontend && npm install && npm run build
 cd ..
 
-# 2. Binary Windows chuẩn của Wails (tags desktop,production + windowsgui)
-go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o croc-p2p-desktop.exe ./desktop
+# 2. Wails CLI chạy từ thư mục gốc repo (app.go + main.go là package main Wails)
+wails build
+
+# Hoặc binary Windows chuẩn của Wails (tags desktop,production + windowsgui)
+go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o croc-p2p-desktop.exe .
 
 # 3. Chạy app
 ./croc-p2p-desktop.exe

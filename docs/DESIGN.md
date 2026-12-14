@@ -185,8 +185,11 @@ Hover ô → tooltip `#123 · 512 KiB · sha256 4f3a…`; chọn peer trong drop
 # Frontend phải build trước vì go:embed nhúng toàn bộ frontend/dist vào exe
 cd frontend && npm install && npm run build && cd ..
 
-# Binary Windows chuẩn của Wails (tags desktop,production + windowsgui)
-go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o croc-p2p-desktop.exe ./desktop
+# Wails CLI (chạy từ thư mục gốc repo: app.go + main.go là package main Wails)
+wails build
+
+# Hoặc build trực tiếp binary Windows chuẩn của Wails (tags desktop,production + windowsgui)
+go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o croc-p2p-desktop.exe .
 ./croc-p2p-desktop.exe
 
 # Xem trước UI trên browser (mock backend, swarm demo ảo)

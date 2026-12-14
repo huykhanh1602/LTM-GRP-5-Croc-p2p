@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 	"github.com/schollz/croc/v10/src/comm"
 )
@@ -651,11 +652,14 @@ func (s *relaySignaler) dialRoomWithRetry(ctx context.Context, roomName string) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		logging.Infof("relay: control dial room=%q addr=%s attempt=%d/%d", roomName, addr, attempt+1, attempts)
 		conn, err := dialer.Dial(ctx, addr, roomName)
 		if err == nil {
+			logging.Infof("relay: control room=%q connected", roomName)
 			return conn, nil
 		}
 		lastErr = classifyRelayError(roomName, err)
+		logging.Warnf("relay: control dial room=%q attempt=%d failed: %v", roomName, attempt+1, lastErr)
 		if !errors.Is(lastErr, ErrRoomFull) && !errors.Is(lastErr, ErrRateLimited) {
 			return nil, lastErr
 		}

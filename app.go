@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/internal/p2p"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -158,6 +159,10 @@ type App struct {
 
 // NewApp returns an App ready to be bound to Wails.
 func NewApp() *App {
+	if err := logging.Init("log.txt"); err != nil {
+		fmt.Fprintf(os.Stderr, "croc-p2p: open log.txt: %v\n", err)
+	}
+	logging.Infof("desktop: croc-p2p desktop app starting (relay=%s)", relayAddr())
 	return &App{
 		jobs:       make(map[string]*transferJob),
 		rates:      newRateMeter(),
@@ -178,6 +183,7 @@ func (a *App) OnStartup(ctx context.Context) {
 	a.stopTicker = cancel
 	a.mu.Unlock()
 
+	logging.Infof("desktop: app startup")
 	go a.progressLoop(tickCtx)
 	go a.chunkMapLoop(tickCtx)
 	a.emit("relay:status", RelayInfo{Addr: relayAddr(), Online: true, RTTMs: 0})
@@ -185,6 +191,7 @@ func (a *App) OnStartup(ctx context.Context) {
 
 // OnShutdown tears down the node and stops the tickers.
 func (a *App) OnShutdown(_ context.Context) {
+	logging.Infof("desktop: app shutdown")
 	a.mu.Lock()
 	if a.stopTicker != nil {
 		a.stopTicker()
@@ -195,6 +202,7 @@ func (a *App) OnShutdown(_ context.Context) {
 	if node != nil {
 		_ = node.Close()
 	}
+	_ = logging.Close()
 }
 
 // ---------------------------------------------------------------------------

@@ -19,17 +19,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/internal/security"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
 // Manager is the default protocol.RoomManager implementation.
-//
-// TODOs for Member 3:
-//  1. Dial the croc relay (m.relayAddr) and implement the JOIN handshake.
-//  2. Route ControlMessage envelopes to/from the relay.
-//  3. Send real PING frames and compute RTT from PONG replies.
-//  4. Persist/replicate the member list so a new coordinator can take over.
 var _ protocol.RoomManager = (*Manager)(nil)
 
 // PeerEventType classifies a membership transition reported by SubscribePeers.
@@ -107,11 +102,8 @@ type pingKey struct {
 const defaultJoinTimeout = 5 * time.Second
 
 // New returns a room manager targeting relayAddr (empty uses DefaultRelay).
-//
-// TODO(Khanh, internal/transport): plug the real croc TCP RelayDialer into
-// NewWithRelayDialer(relayAddr, dialer) once the TCP dial helper is exposed.
-// Until then New keeps using an isolated in-memory LocalNetwork so existing
-// unit tests run offline without touching internal/transport.
+// It uses an isolated in-memory LocalNetwork so unit tests run offline; use
+// NewWithRelayDialer for the real croc relay control plane.
 func New(relayAddr string) *Manager {
 	if relayAddr == "" {
 		relayAddr = protocol.DefaultRelay
@@ -145,6 +137,38 @@ func (m *Manager) SetSelfAddress(localAddr, publicAddr string, nat protocol.NATT
 	m.selfLocalAddr = localAddr
 	m.selfPublicAddr = publicAddr
 	m.selfNAT = nat
+}
+
+// SendControl sends an arbitrary control message to a single peer over the
+// signaler. The data plane uses it to coordinate simultaneous hole punching
+// (MsgPunchSyn) and relay data-room joins (MsgRelayDataReady) on the encrypted
+// pair channel "<roomID>#<minID>-<maxID>".
+func (m *Manager) SendControl(ctx context.Context, peerID string, msg protocol.ControlMessage) error {
+	if peerID == "" {
+		return fmt.Errorf("room: send control: empty recipient: %w", protocol.ErrInvalidMessage)
+	}
+	m.mu.RLock()
+	roomID, selfID := m.roomID, m.self.ID
+	m.mu.RUnlock()
+	if roomID == "" || selfID == "" {
+		return fmt.Errorf("room: send control to %q before joining a room: %w", peerID, protocol.ErrInvalidMessage)
+	}
+	if msg.Version == "" {
+		msg.Version = protocol.ProtocolVersion
+	}
+	if msg.RoomID == "" {
+		msg.RoomID = roomID
+	}
+	if msg.SenderID == "" {
+		msg.SenderID = selfID
+	}
+	if msg.Timestamp.IsZero() {
+		msg.Timestamp = time.Now().UTC()
+	}
+	if err := m.signaler.Send(ctx, peerID, msg); err != nil {
+		return fmt.Errorf("room: send %s to %q: %w", msg.Type, peerID, err)
+	}
+	return nil
 }
 
 // NewWithSignaler returns a room manager whose control messages travel through
@@ -200,9 +224,12 @@ func (m *Manager) CreateRoom(ctx context.Context, roomID, secret string) (protoc
 	self := m.newSelfPeer(true)
 	self.JoinOrder = 1
 	lobby := lobbyRoomID(roomID)
+	logging.Infof("room: create room=%q self=%s joining relay lobby=%q", roomID, self.ID, lobby)
 	if err := joinWithRetry(ctx, m.signaler, lobby, self, m.retryAttempts, m.retryBase, m.retryMax); err != nil {
+		logging.Errorf("room: create room=%q failed to open lobby %q: %v", roomID, lobby, err)
 		return protocol.PeerInfo{}, fmt.Errorf("room: open waiting room %q: %w", lobby, err)
 	}
+	logging.Infof("room: create room=%q lobby ready, coordinator=%s", roomID, self.ID)
 
 	m.mu.Lock()
 	m.roomID = roomID
@@ -260,7 +287,9 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 	m.stopLoops()
 
 	lobby := lobbyRoomID(roomID)
+	logging.Infof("room: join room=%q self=%s joining relay lobby=%q", roomID, self.ID, lobby)
 	if err := joinWithRetry(ctx, m.signaler, lobby, self, m.retryAttempts, m.retryBase, m.retryMax); err != nil {
+		logging.Errorf("room: join room=%q failed to join lobby %q: %v", roomID, lobby, err)
 		return protocol.PeerInfo{}, nil, fmt.Errorf("room: join waiting room %q: %w", lobby, err)
 	}
 	// Whatever happens next, the slot must be free for the next newcomer.
@@ -270,9 +299,12 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 	// runs in the waiting room; on success the coordinator hands us the room
 	// key over the freshly authenticated session. A wrong password, or a peer
 	// that never answers, fails here and the deferred Leave frees the slot.
+	logging.Infof("room: join room=%q starting PAKE handshake in lobby", roomID)
 	if err := m.lobbyHandshake(ctx, roomID, secret); err != nil {
+		logging.Errorf("room: join room=%q PAKE handshake failed: %v", roomID, err)
 		return protocol.PeerInfo{}, nil, err
 	}
+	logging.Infof("room: join room=%q PAKE handshake succeeded, sending JOIN", roomID)
 
 	// Sign the JOIN with the freshly installed room key so the coordinator can
 	// prove we completed the PAKE handshake: AuthToken = HMAC-SHA256(RoomKey,
@@ -296,8 +328,10 @@ func (m *Manager) JoinRoom(ctx context.Context, roomID, secret string) (protocol
 
 	list, err := m.waitForPeerList(ctx, m.joinTimeout)
 	if err != nil {
+		logging.Errorf("room: join room=%q waiting for PEER_LIST failed: %v", roomID, err)
 		return protocol.PeerInfo{}, nil, err
 	}
+	logging.Infof("room: join room=%q received PEER_LIST (term=%d peers=%d files=%d)", roomID, list.Term, len(list.Peers), len(list.Files))
 
 	m.mu.Lock()
 	m.roomID = roomID
@@ -381,8 +415,7 @@ func (m *Manager) LeaveRoom(ctx context.Context) error {
 		m.publish(handoff)
 	}
 
-	// Free the waiting-room slot. Pair-room teardown belongs to the relay
-	// signaler (TODO: agree the room lifecycle with Khanh).
+	// Free the waiting-room slot.
 	if err := m.signaler.Leave(context.Background(), lobbyRoomID(roomID)); err != nil {
 		return fmt.Errorf("room: leave waiting room %q: %w", lobbyRoomID(roomID), err)
 	}
@@ -441,13 +474,10 @@ func (m *Manager) AnnounceFile(ctx context.Context, meta protocol.FileMeta) erro
 	return nil
 }
 
-// PublishBitfield notifies local ControlMessage subscribers of a
-// BITFIELD_UPDATE envelope.
-//
-// Deprecated: per-chunk HAVE and bitfield updates travel directly over the P2P
-// data channel (internal/chunker + internal/transport). The control plane does
-// not store or forward bitfields; this method is kept only to satisfy
-// protocol.RoomManager until the shared interface is updated.
+// PublishBitfield broadcasts a BITFIELD_UPDATE envelope so peers can track
+// which chunks this node owns, and notifies local ControlMessage subscribers.
+// It is part of protocol.RoomManager and used by the p2p Node to advertise
+// newly owned chunks during downloads and after sharing.
 func (m *Manager) PublishBitfield(ctx context.Context, update protocol.BitfieldUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -487,11 +517,8 @@ func (m *Manager) SetLiveness(interval, timeout time.Duration) {
 	}
 }
 
-// Heartbeat refreshes liveness for peerID.
-//
-// TODO(member-3): send a PING over the relay and return the measured RTT when
-// the matching PONG arrives. The scaffold updates LastSeen immediately.
-// Heartbeat pings peerID and returns the measured round-trip time.
+// Heartbeat pings peerID and returns the measured round-trip time, refreshing
+// its LastSeen liveness timestamp.
 //
 // The PING carries its send timestamp and the PONG echoes it, which correlates
 // the reply with its request without adding a request ID to the wire format.

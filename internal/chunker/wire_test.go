@@ -38,8 +38,8 @@ func TestWireRoundTrip(t *testing.T) {
 		t.Fatalf("WriteChunkRequest: %v", err)
 	}
 
-	if msgType != wireTypeRequest {
-		t.Fatalf("got msgType %d, want %d", msgType, wireTypeRequest)
+	if msgType != WireTypeRequest {
+		t.Fatalf("got msgType %d, want %d", msgType, WireTypeRequest)
 	}
 
 	// Verify Data round trip
@@ -65,8 +65,8 @@ func TestWireRoundTrip(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("WriteChunkData: %v", err)
 	}
-	if msgType != wireTypeData {
-		t.Fatalf("got resp msgType %d, want %d", msgType, wireTypeData)
+	if msgType != WireTypeData {
+		t.Fatalf("got resp msgType %d, want %d", msgType, WireTypeData)
 	}
 	if len(respPayload) == 0 {
 		t.Fatal("empty resp payload")
@@ -115,8 +115,8 @@ func TestWireServePeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadChunkMessage: %v", err)
 	}
-	if msgType != wireTypeData {
-		t.Fatalf("expected wireTypeData (%d), got %d: %s", wireTypeData, msgType, string(payload))
+	if msgType != WireTypeData {
+		t.Fatalf("expected WireTypeData (%d), got %d: %s", WireTypeData, msgType, string(payload))
 	}
 
 	// Request chunk out of bounds
@@ -134,7 +134,7 @@ func TestWireServePeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadChunkMessage bad: %v", err)
 	}
-	if msgTypeBad != wireTypeError {
-		t.Fatalf("expected wireTypeError (%d), got %d: %s", wireTypeError, msgTypeBad, string(payloadBad))
+	if msgTypeBad != WireTypeError {
+		t.Fatalf("expected WireTypeError (%d), got %d: %s", WireTypeError, msgTypeBad, string(payloadBad))
 	}
 }

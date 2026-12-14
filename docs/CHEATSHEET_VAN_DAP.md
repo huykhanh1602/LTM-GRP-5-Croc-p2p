@@ -1,7 +1,7 @@
 # CHEAT SHEET VẤN ĐÁP — croc-p2p (Nhóm 5, INT3304)
 
 > Tài liệu ôn thi vấn đáp: cơ chế hoạt động, sơ đồ, con số cần nhớ, và bộ câu hỏi bắt bẻ kèm câu trả lời ngắn.
-> Nguồn chuẩn: [`README.md`](README.md), [`DESIGN.md`](DESIGN.md) và mã nguồn trong [`internal/`](internal).
+> Nguồn chuẩn: [`README.md`](../README.md), [`DESIGN.md`](DESIGN.md) và mã nguồn trong [`internal/`](../internal).
 
 ---
 
@@ -93,27 +93,27 @@ sequenceDiagram
 
 ## 2. Các con số & hằng số phải nhớ
 
-| Hằng số                 | Giá trị                   | Nơi khai báo                                           |
-| ----------------------- | ------------------------- | ------------------------------------------------------ |
-| Kích thước mảnh         | **512 KiB**               | [`ChunkSize`](pkg/protocol/types.go:26)                |
-| Khóa phòng              | **32 byte** (AES-256)     | [`RoomKeySize`](pkg/protocol/types.go:29)              |
-| Heartbeat               | **5 s**                   | [`DefaultHeartbeatInterval`](pkg/protocol/types.go:32) |
-| Peer timeout (failover) | **20 s**                  | [`DefaultPeerTimeout`](pkg/protocol/types.go:33)       |
-| Relay mặc định          | `croc.schollz.com:9009`   | [`DefaultRelay`](pkg/protocol/types.go:23)             |
-| Worker tải song song    | **8**                     | [`defaultWorkers`](internal/chunker/swarm.go:39)       |
-| Request/peer tối đa     | **4**                     | [`defaultPeerInflight`](internal/chunker/swarm.go:40)  |
-| Dial timeout tổng       | **10 s**                  | [`defaultDialTimeout`](internal/transport/nat.go:52)   |
-| LAN direct timeout      | ~**500 ms**               | [`nat.go`](internal/transport/nat.go)                  |
-| Cửa sổ hole punch       | ~**4 s**                  | [`nat.go`](internal/transport/nat.go)                  |
-| STUN server             | `stun.l.google.com:19302` | [`nat.go`](internal/transport/nat.go:42)               |
-| ALPN QUIC data          | `croc-p2p-data/1`         | [`nat.go`](internal/transport/nat.go)                  |
-| Protocol version        | `0.1.0`                   | [`ProtocolVersion`](pkg/protocol/types.go:19)          |
+| Hằng số                 | Giá trị                   | Nơi khai báo                                              |
+| ----------------------- | ------------------------- | --------------------------------------------------------- |
+| Kích thước mảnh         | **512 KiB**               | [`ChunkSize`](../pkg/protocol/types.go:26)                |
+| Khóa phòng              | **32 byte** (AES-256)     | [`RoomKeySize`](../pkg/protocol/types.go:29)              |
+| Heartbeat               | **5 s**                   | [`DefaultHeartbeatInterval`](../pkg/protocol/types.go:32) |
+| Peer timeout (failover) | **20 s**                  | [`DefaultPeerTimeout`](../pkg/protocol/types.go:33)       |
+| Relay mặc định          | `croc.schollz.com:9009`   | [`DefaultRelay`](../pkg/protocol/types.go:23)             |
+| Worker tải song song    | **8**                     | [`defaultWorkers`](../internal/chunker/swarm.go:39)       |
+| Request/peer tối đa     | **4**                     | [`defaultPeerInflight`](../internal/chunker/swarm.go:40)  |
+| Dial timeout tổng       | **10 s**                  | [`defaultDialTimeout`](../internal/transport/nat.go:52)   |
+| LAN direct timeout      | ~**500 ms**               | [`nat.go`](../internal/transport/nat.go)                  |
+| Cửa sổ hole punch       | ~**4 s**                  | [`nat.go`](../internal/transport/nat.go)                  |
+| STUN server             | `stun.l.google.com:19302` | [`nat.go`](../internal/transport/nat.go:42)               |
+| ALPN QUIC data          | `croc-p2p-data/1`         | [`nat.go`](../internal/transport/nat.go)                  |
+| Protocol version        | `0.1.0`                   | [`ProtocolVersion`](../pkg/protocol/types.go:19)          |
 
 ---
 
 ## 3. Bốn cơ chế cốt lõi (nói to, rõ, có số)
 
-### 3.1 PAKE + E2EE — [`internal/security/security.go`](internal/security/security.go)
+### 3.1 PAKE + E2EE — [`internal/security/security.go`](../internal/security/security.go)
 
 - Bắt tay **PAKE** (`schollz/pake/v3`, đường cong **P-256**) trên luồng byte riêng `#pake`.
 - Danh tính PAKE ràng buộc phòng: `croc-p2p/room/v1/<roomID>` và `croc-p2p/pair/v1` → **không tái sử dụng** bắt tay sang phòng khác.
@@ -121,23 +121,23 @@ sequenceDiagram
 - **Key confirmation** bằng HMAC-SHA256 → sai mật khẩu fail ngay với `protocol.ErrUnauthorized`.
 - **AES-256-GCM**: nonce ngẫu nhiên **ghép trước** ciphertext; dùng cho **cả control frame unicast lẫn `PeerConn` dữ liệu**.
 - `Fingerprint()` = 8 byte đầu SHA-256 của khóa phòng → để 2 máy so khớp.
-- **JOIN authentication**: `AuthToken = HMAC-SHA256(RoomKey, roomID + ":" + peer.ID)` — chứng minh đã hoàn tất PAKE, chặn kẻ chèn JOIN giả ([`control.go:231`](internal/room/control.go:231)).
+- **JOIN authentication**: `AuthToken = HMAC-SHA256(RoomKey, roomID + ":" + peer.ID)` — chứng minh đã hoàn tất PAKE, chặn kẻ chèn JOIN giả ([`control.go:231`](../internal/room/control.go:231)).
 
-### 3.2 Bầu coordinator phi tập trung — [`internal/room/manager.go`](internal/room/manager.go)
+### 3.2 Bầu coordinator phi tập trung — [`internal/room/manager.go`](../internal/room/manager.go)
 
 - Mỗi peer nhận `JoinOrder` tăng dần (từ 1) trong JOIN/PEER_LIST. **Coordinator = JoinOrder nhỏ nhất còn online**; hòa thì so `PeerID` nhỏ hơn → **tất định trên mọi máy**.
 - Heartbeat PING/PONG: coordinator ping tất cả; **chỉ successor** (người kế tiếp theo thứ tự) ping coordinator → traffic **tuyến tính O(N)**, không bùng nổ O(N²).
 - Coordinator im lặng > `PeerTimeout` (20 s) → successor tự nhận vai, **Term+1**, phát `ELECT_COORDINATOR` + `PEER_LIST` mới.
 - **Xung đột/split-brain**: `Term` cao hơn thắng, coordinator cũ tự xuống vai. LEAVE êm ái → chuyển giao ngay, không phải chờ timeout.
 
-### 3.3 Swarm chunker — [`internal/chunker/`](internal/chunker)
+### 3.3 Swarm chunker — [`internal/chunker/`](../internal/chunker)
 
 - Cắt tệp **512 KiB**, theo dõi bằng **bitfield** (`bits-and-blooms/bitset`).
 - Cập nhật `BITFIELD_UPDATE`/`HAVE` thời gian thực → peer vừa tải xong mảnh có thể phục vụ ngay (multi-source).
 - Lập lịch **Rarest-First**: mảnh ít nguồn nhất ưu tiên trước; tối đa **8 worker**, **4 request/peer**; retry có backoff; **ban peer gửi dữ liệu sai**.
 - **Tin hash của chủ tệp, không tin hash của peer gửi**: so từng mảnh với `ChunkHashes` do sharer công bố, và SHA-256 toàn tệp khi lắp ráp. Ghi **nguyên tử** `.tmp` → `rename`.
 
-### 3.4 NAT traversal — [`internal/transport/nat.go`](internal/transport/nat.go)
+### 3.4 NAT traversal — [`internal/transport/nat.go`](../internal/transport/nat.go)
 
 Thứ tự cho mỗi kết nối dữ liệu:
 
@@ -151,23 +151,23 @@ Thứ tự cho mỗi kết nối dữ liệu:
 ### 3.5 Keepalive {0x01}
 
 - Relay croc phát frame 1 byte `{0x01}` định kỳ để giữ NAT.
-- **Control plane**: [`recvControl()`](internal/room/signaler_relay.go:694) bỏ qua qua `isKeepaliveFrame`.
-- **Data plane**: [`commStream.Read`](internal/transport/nat.go:1002) bỏ `len==1 && b[0]==0x01`.
+- **Control plane**: [`recvControl()`](../internal/room/signaler_relay.go:694) bỏ qua qua `isKeepaliveFrame`.
+- **Data plane**: [`commStream.Read`](../internal/transport/nat.go:1002) bỏ `len==1 && b[0]==0x01`.
 - Nếu không lọc → bộ giải mã length-prefixed JSON sẽ hiểu nhầm 0x01 là kích thước frame → hỏng handshake.
 
 ---
 
 ## 4. Cấu trúc dữ liệu wire (nhớ tên + ý nghĩa)
 
-| Kiểu                     | Ý nghĩa                                                                       | File                                        |
-| ------------------------ | ----------------------------------------------------------------------------- | ------------------------------------------- |
-| `ControlMessage`         | Envelope control: `Version/Type/RoomID/SenderID/Term/Seq/Timestamp` + payload | [`types.go:181`](pkg/protocol/types.go:181) |
-| `PeerInfo`               | Thành viên: `ID/Addr/LocalAddr/NAT/JoinOrder/Coordinator/Status`              | [`types.go:99`](pkg/protocol/types.go:99)   |
-| `FileMeta`               | Metadata tệp: `Size/ChunkSize/NumChunks/SHA256/ChunkHashes[]`                 | [`types.go:117`](pkg/protocol/types.go:117) |
-| `BitfieldUpdate`         | Trạng thái mảnh của một peer                                                  | [`types.go:136`](pkg/protocol/types.go:136) |
-| `JoinPayload`            | `Peer + AuthToken` (HMAC)                                                     | [`types.go:174`](pkg/protocol/types.go:174) |
-| `ChunkRequest/ChunkData` | Yêu cầu/trả một mảnh trên `PeerConn`                                          | [`types.go:150`](pkg/protocol/types.go:150) |
-| `ElectionInfo`           | `CoordinatorID + Term + Reason`                                               | [`types.go:143`](pkg/protocol/types.go:143) |
+| Kiểu                     | Ý nghĩa                                                                       | File                                           |
+| ------------------------ | ----------------------------------------------------------------------------- | ---------------------------------------------- |
+| `ControlMessage`         | Envelope control: `Version/Type/RoomID/SenderID/Term/Seq/Timestamp` + payload | [`types.go:181`](../pkg/protocol/types.go:181) |
+| `PeerInfo`               | Thành viên: `ID/Addr/LocalAddr/NAT/JoinOrder/Coordinator/Status`              | [`types.go:99`](../pkg/protocol/types.go:99)   |
+| `FileMeta`               | Metadata tệp: `Size/ChunkSize/NumChunks/SHA256/ChunkHashes[]`                 | [`types.go:117`](../pkg/protocol/types.go:117) |
+| `BitfieldUpdate`         | Trạng thái mảnh của một peer                                                  | [`types.go:136`](../pkg/protocol/types.go:136) |
+| `JoinPayload`            | `Peer + AuthToken` (HMAC)                                                     | [`types.go:174`](../pkg/protocol/types.go:174) |
+| `ChunkRequest/ChunkData` | Yêu cầu/trả một mảnh trên `PeerConn`                                          | [`types.go:150`](../pkg/protocol/types.go:150) |
+| `ElectionInfo`           | `CoordinatorID + Term + Reason`                                               | [`types.go:143`](../pkg/protocol/types.go:143) |
 
 Message types: `JOIN`, `JOIN_ACK`, `PEER_LIST`, `FILE_ANNOUNCE`, `BITFIELD_UPDATE`, `PING`, `PONG`, `ELECT_COORDINATOR`, `LEAVE`, `ERROR`.
 
@@ -175,16 +175,16 @@ Message types: `JOIN`, `JOIN_ACK`, `PEER_LIST`, `FILE_ANNOUNCE`, `BITFIELD_UPDAT
 
 ## 5. Bảng "module → file → một dòng"
 
-| Package              | File chính                                                                                                                                 | Trách nhiệm                                                   |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
-| `pkg/protocol`       | [`types.go`](pkg/protocol/types.go)                                                                                                        | Kiểu wire, hằng số, sentinel error, interface provider        |
-| `internal/security`  | [`security.go`](internal/security/security.go)                                                                                             | PAKE P-256, HKDF, AES-256-GCM, fingerprint                    |
-| `internal/room`      | [`manager.go`](internal/room/manager.go), [`control.go`](internal/room/control.go), [`signaler_relay.go`](internal/room/signaler_relay.go) | Thành viên, heartbeat, election, PAKE stream, relay signaling |
-| `internal/transport` | [`nat.go`](internal/transport/nat.go), [`relay_dialer.go`](internal/transport/relay_dialer.go)                                             | LAN/STUN/QUIC/relay, secureStream                             |
-| `internal/chunker`   | [`swarm.go`](internal/chunker/swarm.go), [`scheduler.go`](internal/chunker/scheduler.go), [`wire.go`](internal/chunker/wire.go)            | Chia mảnh, bitfield, rarest-first, hash verify                |
-| `internal/p2p`       | [`node.go`](internal/p2p/node.go)                                                                                                          | Ghép 3 module, truyền mảnh E2EE, thống kê                     |
-| `cmd/croc-p2p`       | [`main.go`](cmd/croc-p2p/main.go)                                                                                                          | CLI + REPL                                                    |
-| `desktop`            | [`app.go`](desktop/app.go), [`main.go`](desktop/main.go)                                                                                   | Wails app, bindings, ticker progress                          |
+| Package              | File chính                                                                                                                                                                                               | Trách nhiệm                                                   |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `pkg/protocol`       | [`types.go`](../pkg/protocol/types.go)                                                                                                                                                                   | Kiểu wire, hằng số, sentinel error, interface provider        |
+| `internal/security`  | [`security.go`](../internal/security/security.go)                                                                                                                                                        | PAKE P-256, HKDF, AES-256-GCM, fingerprint                    |
+| `internal/room`      | [`manager.go`](../internal/room/manager.go), [`control.go`](../internal/room/control.go), [`signaler_relay.go`](../internal/room/signaler_relay.go), [`croc_dialer.go`](../internal/room/croc_dialer.go) | Thành viên, heartbeat, election, PAKE stream, relay signaling |
+| `internal/transport` | [`nat.go`](../internal/transport/nat.go)                                                                                                                                                                 | LAN/STUN/QUIC/relay, secureStream                             |
+| `internal/chunker`   | [`swarm.go`](../internal/chunker/swarm.go), [`scheduler.go`](../internal/chunker/scheduler.go), [`wire.go`](../internal/chunker/wire.go)                                                                 | Chia mảnh, bitfield, rarest-first, hash verify                |
+| `internal/p2p`       | [`node.go`](../internal/p2p/node.go)                                                                                                                                                                     | Ghép 3 module, truyền mảnh E2EE, thống kê                     |
+| `cmd/croc-p2p`       | [`main.go`](../cmd/croc-p2p/main.go)                                                                                                                                                                     | CLI + REPL                                                    |
+| root (Wails app)     | [`app.go`](../app.go), [`main.go`](../main.go)                                                                                                                                                           | Wails app, bindings, ticker progress                          |
 
 ---
 
@@ -208,7 +208,7 @@ Message types: `JOIN`, `JOIN_ACK`, `PEER_LIST`, `FILE_ANNOUNCE`, `BITFIELD_UPDAT
 6. **Nếu relay độc hại (MITM) thì sao?**
    → Relay có thể chặn kênh nhưng không tạo được khóa phòng: PAKE bind với `roomID`, key confirmation HMAC sẽ fail nếu hai bên không cùng secret. TLS của QUIC tự ký nên ta **không** tin TLS, ta tin room key.
 7. **Kẻ chèn JOIN giả vào lobby thì sao?**
-   → JOIN phải kèm `AuthToken = HMAC(RoomKey, roomID:peerID)`; không chạy được PAKE thì không tính được token → coordinator từ chối `ErrUnauthorized` ([`control.go:231`](internal/room/control.go:231), test [`handshake_test.go`](internal/room/handshake_test.go:64)).
+   → JOIN phải kèm `AuthToken = HMAC(RoomKey, roomID:peerID)`; không chạy được PAKE thì không tính được token → coordinator từ chối `ErrUnauthorized` ([`control.go:231`](../internal/room/control.go:231), test [`handshake_test.go`](../internal/room/handshake_test.go:64)).
 8. **Nonce AES-GCM có bị trùng không?**
    → Nonce ngẫu nhiên 12 B sinh từ `crypto/rand` cho mỗi lần mã hóa, ghép trước ciphertext. Xác suất trùng trong một khóa là cực nhỏ; hướng nâng cấp là counter nonce nếu cần tuyệt đối.
 9. **Tại sao `InsecureSkipVerify=true` mà vẫn an toàn?**
@@ -227,7 +227,7 @@ Message types: `JOIN`, `JOIN_ACK`, `PEER_LIST`, `FILE_ANNOUNCE`, `BITFIELD_UPDAT
 14. **Heartbeat có gây bão O(N²) không?**
     → Không. Coordinator ping mọi người, nhưng **chỉ successor** ping lại coordinator → O(N) message mỗi chu kỳ.
 15. **`JoinOrder=0` (chưa biết) thì sao?**
-    → Bị xếp **cuối** (coi như join trễ nhất) để không "vô tình" thừa kế quyền coordinator ([`manager.go:984`](internal/room/manager.go:984)).
+    → Bị xếp **cuối** (coi như join trễ nhất) để không "vô tình" thừa kế quyền coordinator ([`manager.go:984`](../internal/room/manager.go:984)).
 
 ### D. Swarm & toàn vẹn dữ liệu
 

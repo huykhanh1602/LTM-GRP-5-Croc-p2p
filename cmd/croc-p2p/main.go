@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/internal/p2p"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
@@ -38,31 +39,44 @@ Inside a create/join session:
 `
 
 func main() {
-	if len(os.Args) < 2 {
+	if err := logging.Init("log.txt"); err != nil {
+		fmt.Fprintf(os.Stderr, "croc-p2p: open log.txt: %v\n", err)
+	}
+	logging.Infof("cli: croc-p2p %s starting args=%v", protocol.ProtocolVersion, os.Args)
+	code := run(os.Args[1:])
+	logging.Infof("cli: exiting code=%d", code)
+	_ = logging.Close()
+	os.Exit(code)
+}
+
+func run(args []string) int {
+	if len(args) < 1 {
 		fmt.Fprint(os.Stderr, usageText)
-		os.Exit(1)
+		return 1
 	}
 
 	var err error
-	switch os.Args[1] {
+	switch args[0] {
 	case "create":
-		err = runCreate(os.Args[2:])
+		err = runCreate(args[1:])
 	case "join":
-		err = runJoin(os.Args[2:])
+		err = runJoin(args[1:])
 	case "version":
 		fmt.Printf("croc-p2p %s\n", protocol.ProtocolVersion)
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 	case "share", "get":
-		err = fmt.Errorf("%s is only available inside a create/join session", os.Args[1])
+		err = fmt.Errorf("%s is only available inside a create/join session", args[0])
 	default:
-		err = fmt.Errorf("unknown command %q", os.Args[1])
+		err = fmt.Errorf("unknown command %q", args[0])
 	}
 
 	if err != nil {
+		logging.Errorf("cli: %v", err)
 		fmt.Fprintf(os.Stderr, "croc-p2p: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func runCreate(args []string) error {

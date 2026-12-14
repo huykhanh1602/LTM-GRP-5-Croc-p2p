@@ -57,6 +57,18 @@ const (
 	MsgElectCoordinator MessageType = "ELECT_COORDINATOR"
 	MsgLeave            MessageType = "LEAVE"
 	MsgError            MessageType = "ERROR"
+
+	// Data-plane coordination signals exchanged over the encrypted pair
+	// channel "<roomID>#<minID>-<maxID>".
+	//
+	// MsgPunchSyn is sent by the peer that initiates GetPeerConn so the
+	// remote side simultaneously fires UDP/QUIC hole-punching probes towards
+	// the initiator's public address, opening both NAT pinholes.
+	MsgPunchSyn MessageType = "PUNCH_SYN"
+	// MsgRelayDataReady tells the remote peer to join the deterministic
+	// "<roomID>#data-<minID>-<maxID>" croc relay data room so the relay
+	// fallback tunnel can be paired.
+	MsgRelayDataReady MessageType = "RELAY_DATA_READY"
 )
 
 // PeerStatus is the liveness state of a room member.

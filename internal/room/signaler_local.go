@@ -17,12 +17,8 @@ const (
 )
 
 // LocalNetwork is an in-process stand-in for the croc relay. It lets several
-// Managers exchange control messages inside one process, which is what the
-// tests use until signaler_relay.go exists.
-//
-// TODO(member-3): signaler_relay.go must reproduce the same behaviour over the
-// real relay (two peers per room, lobby slot, pair rooms roomID#idA-idB). The
-// room naming and the "who dials whom" rules have to be agreed with Khanh.
+// Managers exchange control messages inside one process for tests; the real
+// relay implementation lives in signaler_relay.go.
 type LocalNetwork struct {
 	mu        sync.Mutex
 	rooms     map[string][]string                // room name -> member peer IDs (max 2)
