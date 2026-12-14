@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -724,5 +725,198 @@ func TestForgetRemovesPartFileButNotTheSource(t *testing.T) {
 	}
 	if _, err := os.Stat(part); !os.IsNotExist(err) {
 		t.Fatal("Forget should delete the .part file of a download")
+	}
+}
+
+// partialPeerSetup builds a seeder, a "partial" peer that only owns the even
+// chunks and a "full" peer, for the tests where the bitfield arrives early.
+func partialPeerSetup(t *testing.T, seed int64) (meta protocol.FileMeta, data []byte, partial *testPeer, net *testNet) {
+	t.Helper()
+	path, data := writeRandomFile(t, 7*cs+5, seed) // 8 chunks
+	seeder, meta := newSeeder(t, path)
+	partial = &testPeer{id: "partial", mgr: seeder}
+	full := &testPeer{id: "full", mgr: seeder}
+	return meta, data, partial, newNet(partial, full)
+}
+
+func assertOnlyEvenChunks(t *testing.T, p *testPeer) {
+	t.Helper()
+	for _, idx := range p.requests() {
+		if idx%2 != 0 {
+			t.Errorf("asked a peer for chunk %d which its bitfield says it lacks", idx)
+		}
+	}
+}
+
+func TestPeerBitfieldBeforeDownloadIsKept(t *testing.T) {
+	meta, data, partial, net := partialPeerSetup(t, 40)
+	leecher := newLeecher(t, net)
+
+	// Nothing registered yet: this is what Node does on BITFIELD_UPDATE.
+	if err := leecher.SetPeerBitfield(meta.ID, "partial", bitfieldOf(t, 8, 0, 2, 4, 6)); err != nil {
+		t.Fatalf("early bitfield rejected: %v", err)
+	}
+	if err := leecher.Download(ctxWithTimeout(t), meta, net.infos()); err != nil {
+		t.Fatal(err)
+	}
+	assertDownloaded(t, leecher, meta, data)
+	assertOnlyEvenChunks(t, partial)
+}
+
+func TestPeerBitfieldBeforeRegisterFileIsKept(t *testing.T) {
+	meta, data, partial, net := partialPeerSetup(t, 41)
+	leecher := newLeecher(t, net)
+
+	if err := leecher.SetPeerBitfield(meta.ID, "partial", bitfieldOf(t, 8, 0, 2, 4, 6)); err != nil {
+		t.Fatal(err)
+	}
+	if err := leecher.RegisterFile(meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := leecher.Download(ctxWithTimeout(t), meta, net.infos()); err != nil {
+		t.Fatal(err)
+	}
+	assertDownloaded(t, leecher, meta, data)
+	assertOnlyEvenChunks(t, partial)
+}
+
+func TestEarlyHaveMessagesAreKept(t *testing.T) {
+	meta, data, partial, net := partialPeerSetup(t, 42)
+	leecher := newLeecher(t, net)
+
+	// HAVE-only peer: no bitfield was ever received, only individual HAVEs.
+	for _, idx := range []uint32{0, 2, 4} {
+		if err := leecher.MarkPeerHas(meta.ID, "partial", idx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := leecher.MarkPeerHas(meta.ID, "partial", 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := leecher.Download(ctxWithTimeout(t), meta, net.infos()); err != nil {
+		t.Fatal(err)
+	}
+	assertDownloaded(t, leecher, meta, data)
+	assertOnlyEvenChunks(t, partial)
+}
+
+func TestEarlyBitfieldThenHaveCombine(t *testing.T) {
+	path, _ := writeRandomFile(t, 7*cs+5, 43) // 8 chunks
+	_, meta := newSeeder(t, path)
+	m := newManager(t)
+
+	if err := m.MarkPeerHas(meta.ID, "p", 7); err != nil { // superseded by the bitfield below
+		t.Fatal(err)
+	}
+	if err := m.SetPeerBitfield(meta.ID, "p", bitfieldOf(t, 8, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MarkPeerHas(meta.ID, "p", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RegisterFile(meta); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := m.state(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx := uint32(0); idx < 8; idx++ {
+		want := idx == 1 || idx == 3
+		if got := state.peerHas("p", idx); got != want {
+			t.Errorf("peerHas(%d) = %v, want %v", idx, got, want)
+		}
+	}
+}
+
+func TestEarlyAnnouncementsForTheWrongSizeAreDropped(t *testing.T) {
+	meta, data, partial, net := partialPeerSetup(t, 44)
+	leecher := newLeecher(t, net)
+
+	// 6-chunk bitfield for an 8-chunk file, and an out-of-range HAVE: both must
+	// be ignored at apply time without failing the download.
+	if err := leecher.SetPeerBitfield(meta.ID, "partial", bitfieldOf(t, 6, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := leecher.MarkPeerHas(meta.ID, "full", 99); err != nil {
+		t.Fatal(err)
+	}
+	if err := leecher.Download(ctxWithTimeout(t), meta, net.infos()); err != nil {
+		t.Fatalf("hostile early announcements broke the download: %v", err)
+	}
+	assertDownloaded(t, leecher, meta, data)
+	_ = partial // unknown bitfield => treated as owning everything, any index may be asked
+}
+
+func TestEarlyAnnouncementsAreBounded(t *testing.T) {
+	m := newManager(t)
+
+	if err := m.SetPeerBitfield("f", "p", nil); !errors.Is(err, protocol.ErrInvalidMessage) {
+		t.Errorf("empty early bitfield: err = %v, want ErrInvalidMessage", err)
+	}
+	if err := m.SetPeerBitfield("f", "p", make([]byte, maxPendingBitfield+1)); !errors.Is(err, protocol.ErrInvalidMessage) {
+		t.Errorf("oversized early bitfield: err = %v, want ErrInvalidMessage", err)
+	}
+	if err := m.SetPeerBitfield("f", "", bitfieldOf(t, 8)); !errors.Is(err, protocol.ErrInvalidMessage) {
+		t.Errorf("empty peer id: err = %v, want ErrInvalidMessage", err)
+	}
+
+	for i := 0; i < maxPendingFiles*3; i++ {
+		if err := m.MarkPeerHas(fmt.Sprintf("file-%d", i), "p", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxPendingPeersPerFile*3; i++ {
+		if err := m.MarkPeerHas("one-file", fmt.Sprintf("peer-%d", i), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxPendingHaves*3; i++ {
+		if err := m.MarkPeerHas("one-peer", "p", uint32(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.pending) > maxPendingFiles {
+		t.Errorf("%d pending files, limit %d", len(m.pending), maxPendingFiles)
+	}
+	if n := len(m.pending["one-file"].peers); n > maxPendingPeersPerFile {
+		t.Errorf("%d pending peers for one file, limit %d", n, maxPendingPeersPerFile)
+	}
+	if n := len(m.pending["one-peer"].peers["p"].haves); n > maxPendingHaves {
+		t.Errorf("%d pending HAVEs for one peer, limit %d", n, maxPendingHaves)
+	}
+}
+
+func TestRemovePeerDropsEarlyAnnouncements(t *testing.T) {
+	path, _ := writeRandomFile(t, 7*cs+5, 45)
+	_, meta := newSeeder(t, path)
+	m := newManager(t)
+
+	if err := m.SetPeerBitfield(meta.ID, "gone", bitfieldOf(t, 8, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetPeerBitfield(meta.ID, "stays", bitfieldOf(t, 8, 1)); err != nil {
+		t.Fatal(err)
+	}
+	m.RemovePeer("gone")
+	if err := m.RegisterFile(meta); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := m.state(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if _, ok := state.peers["gone"]; ok {
+		t.Error("removed peer's early bitfield was applied")
+	}
+	if _, ok := state.peers["stays"]; !ok {
+		t.Error("other peer's early bitfield was lost")
 	}
 }
