@@ -129,21 +129,275 @@ type Node struct {
 	haveOnce sync.Once
 }
 
-// peerChunkConn serializes request/response pairs over one persistent PeerConn
-// lane. Each peer keeps StreamsPerPeer independent lanes, each with its own
-// gate, buffered reader and buffered writer, so several chunks can be in flight
-// to the same peer at once.
+// lanePipelineDepth is how many chunk requests may be in flight on one lane.
+// The wire protocol is still strict request/response (responses arrive in
+// request order), but a lane no longer stops the network after every 512 KiB
+// chunk waiting for a full round trip.
+const lanePipelineDepth = 4
+
+// peerChunkConn is one persistent data-plane lane to a peer. It holds the
+// session currently serving the lane and a slot semaphore that caps how many
+// requests may be in flight on the lane at once.
 type peerChunkConn struct {
-	lane   int
-	gate   chan struct{}
-	conn   protocol.PeerConn
-	reader *bufio.Reader
-	writer *bufio.Writer
+	lane    int
+	slots   chan struct{}
+	dialMu  sync.Mutex
+	mu      sync.Mutex
+	session *laneSession
 }
 
 // peerChunkPool is the set of data-plane lanes for one peer.
 type peerChunkPool struct {
 	lanes [protocol.StreamsPerPeer]*peerChunkConn
+}
+
+// laneRequest is one ChunkRequest waiting for its response on a lane.
+type laneRequest struct {
+	req  protocol.ChunkRequest
+	resp chan laneResult
+}
+
+type laneResult struct {
+	resp protocol.ChunkData
+	err  error
+}
+
+func (lr *laneRequest) deliver(res laneResult) {
+	select {
+	case lr.resp <- res:
+	default:
+	}
+}
+
+// laneSession owns one persistent PeerConn and pipelines request/response pairs
+// over it: a writer goroutine sends requests, a reader goroutine reads the
+// ordered response stream and resolves waiting requests FIFO. Responses on a
+// single stream arrive in request order, so FIFO matching is exact and the
+// wire frame format is unchanged.
+type laneSession struct {
+	lane   int
+	conn   protocol.PeerConn
+	reader *bufio.Reader
+	writer *bufio.Writer
+
+	sendCh chan *laneRequest
+	done   chan struct{}
+
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending []*laneRequest
+	dead    bool
+	err     error
+
+	closeOnce sync.Once
+}
+
+func newLaneSession(lane int, conn protocol.PeerConn) *laneSession {
+	s := &laneSession{
+		lane:   lane,
+		conn:   conn,
+		reader: bufio.NewReaderSize(conn, chunker.WireBufferSize),
+		writer: bufio.NewWriterSize(conn, chunker.WireBufferSize),
+		sendCh: make(chan *laneRequest, lanePipelineDepth),
+		done:   make(chan struct{}),
+	}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func (s *laneSession) start() {
+	go s.writeLoop()
+	go s.readLoop()
+}
+
+func (s *laneSession) writeLoop() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case lr := <-s.sendCh:
+			if lr == nil {
+				return
+			}
+			stop := setWriteDeadline(s.conn, chunker.WireTimeout)
+			err := chunker.WriteChunkRequest(s.writer, lr.req)
+			if err == nil {
+				err = s.writer.Flush()
+			}
+			stop()
+			if err != nil {
+				s.fail(fmt.Errorf("p2p: lane %d: send chunk request: %w", s.lane, err))
+				return
+			}
+		}
+	}
+}
+
+func (s *laneSession) readLoop() {
+	for {
+		s.mu.Lock()
+		for len(s.pending) == 0 && !s.dead {
+			s.cond.Wait()
+		}
+		if s.dead {
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+
+		stop := setReadDeadline(s.conn, chunker.WireTimeout)
+		msgType, payload, err := chunker.ReadChunkMessage(s.reader)
+		stop()
+		if err != nil {
+			s.fail(fmt.Errorf("p2p: lane %d: read chunk response: %w", s.lane, err))
+			return
+		}
+
+		s.mu.Lock()
+		if len(s.pending) == 0 || s.dead {
+			s.mu.Unlock()
+			continue
+		}
+		lr := s.pending[0]
+		s.pending = s.pending[1:]
+		s.mu.Unlock()
+
+		res, broken := decodeLaneResponse(s.lane, msgType, payload)
+		lr.deliver(res)
+		if broken {
+			s.fail(res.err)
+			return
+		}
+	}
+}
+
+// decodeLaneResponse decodes one response frame. broken reports whether the
+// lane stream can no longer be trusted and must be torn down; a peer-reported
+// chunk-unavailable error is a valid response and keeps the lane healthy.
+func decodeLaneResponse(lane int, msgType byte, payload []byte) (res laneResult, broken bool) {
+	switch msgType {
+	case chunker.WireTypeData:
+		resp, err := chunker.DecodeChunkData(payload)
+		if err != nil {
+			return laneResult{err: fmt.Errorf("p2p: lane %d: decode chunk data: %w", lane, err)}, true
+		}
+		return laneResult{resp: resp}, false
+	case chunker.WireTypeError:
+		return laneResult{err: fmt.Errorf("p2p: %s: %w", string(payload), protocol.ErrChunkUnavailable)}, false
+	default:
+		return laneResult{err: fmt.Errorf("p2p: peer returned unexpected message type %d: %w", msgType, protocol.ErrInvalidMessage)}, true
+	}
+}
+
+func (s *laneSession) fail(err error) {
+	if err == nil {
+		err = fmt.Errorf("p2p: lane %d closed: %w", s.lane, protocol.ErrP2PUnavailable)
+	}
+	s.mu.Lock()
+	if s.dead {
+		s.mu.Unlock()
+		return
+	}
+	s.dead = true
+	s.err = err
+	pending := s.pending
+	s.pending = nil
+	close(s.done)
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	s.closeOnce.Do(func() { _ = s.conn.Close() })
+	for _, lr := range pending {
+		lr.deliver(laneResult{err: err})
+	}
+}
+
+func (s *laneSession) isDead() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dead
+}
+
+func (s *laneSession) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	return fmt.Errorf("p2p: lane %d closed: %w", s.lane, protocol.ErrP2PUnavailable)
+}
+
+func (s *laneSession) roundTrip(ctx context.Context, req protocol.ChunkRequest) (protocol.ChunkData, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.ChunkData{}, err
+	}
+	lr := &laneRequest{req: req, resp: make(chan laneResult, 1)}
+
+	s.mu.Lock()
+	if s.dead {
+		err := s.err
+		s.mu.Unlock()
+		if err == nil {
+			err = fmt.Errorf("p2p: lane %d closed: %w", s.lane, protocol.ErrP2PUnavailable)
+		}
+		return protocol.ChunkData{}, err
+	}
+	s.pending = append(s.pending, lr)
+	// At most lanePipelineDepth callers hold a lane slot and sendCh has the
+	// same capacity, so this send cannot block.
+	select {
+	case s.sendCh <- lr:
+	default:
+		s.pending = s.pending[:len(s.pending)-1]
+		s.mu.Unlock()
+		return protocol.ChunkData{}, fmt.Errorf("p2p: lane %d: pipeline full: %w", s.lane, protocol.ErrP2PUnavailable)
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	stopCancel := context.AfterFunc(ctx, func() { s.fail(ctx.Err()) })
+	defer stopCancel()
+
+	select {
+	case res := <-lr.resp:
+		return res.resp, res.err
+	case <-s.done:
+		select {
+		case res := <-lr.resp:
+			return res.resp, res.err
+		default:
+		}
+		return protocol.ChunkData{}, s.failure()
+	}
+}
+
+type readDeadliner interface {
+	SetReadDeadline(time.Time) error
+}
+
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
+// setReadDeadline applies timeout to conn's read side and returns a function
+// that clears it. It is a no-op when the PeerConn implementation does not
+// expose deadlines.
+func setReadDeadline(conn protocol.PeerConn, timeout time.Duration) func() {
+	d, ok := conn.(readDeadliner)
+	if !ok {
+		return func() {}
+	}
+	_ = d.SetReadDeadline(time.Now().Add(timeout))
+	return func() { _ = d.SetReadDeadline(time.Time{}) }
+}
+
+func setWriteDeadline(conn protocol.PeerConn, timeout time.Duration) func() {
+	d, ok := conn.(writeDeadliner)
+	if !ok {
+		return func() {}
+	}
+	_ = d.SetWriteDeadline(time.Now().Add(timeout))
+	return func() { _ = d.SetWriteDeadline(time.Time{}) }
 }
 
 // NewNode creates a Node. Call Create or Join to start it.
@@ -185,12 +439,12 @@ func NewNode(cfg Config) *Node {
 		chunks:     chunks,
 		ctx:        ctx,
 		cancel:     cancel,
-		files:     make(map[string]protocol.FileMeta),
-		holders:   make(map[string]map[string]bool),
-		fetched:   make(map[string]int),
-		served:    make(map[string]int),
-		peerConns: make(map[string]*peerChunkPool),
-		haveCh:    make(chan string, 64),
+		files:      make(map[string]protocol.FileMeta),
+		holders:    make(map[string]map[string]bool),
+		fetched:    make(map[string]int),
+		served:     make(map[string]int),
+		peerConns:  make(map[string]*peerChunkPool),
+		haveCh:     make(chan string, 64),
 	}
 }
 
@@ -741,10 +995,18 @@ func (n *Node) countServe(peerID string) {
 // Encrypted chunk transfer
 // ---------------------------------------------------------------------------
 
-// fetchChunk implements chunker.FetchFunc over an encrypted PeerConn using the
-// shared chunker wire protocol. A per-peer gate keeps each request paired with
-// its response while reusing the same buffered PeerConn across chunks.
+// fetchChunk implements chunker.FetchFunc over an encrypted PeerConn lane. The
+// lane pipelines up to lanePipelineDepth requests so the network stays busy
+// instead of going quiet between 512 KiB chunks. A lane that died (for example
+// because the seeder closed an idle connection) is redialed once transparently.
 func (n *Node) fetchChunk(ctx context.Context, source protocol.PeerInfo, req protocol.ChunkRequest) (protocol.ChunkData, error) {
+	if req.RoomID == "" {
+		req.RoomID = n.roomID
+	}
+	if req.RequesterID == "" {
+		req.RequesterID = n.selfID
+	}
+
 	requestCtx, cancel := context.WithCancel(ctx)
 	stopNodeCancel := context.AfterFunc(n.ctx, cancel)
 	defer func() {
@@ -752,33 +1014,43 @@ func (n *Node) fetchChunk(ctx context.Context, source protocol.PeerInfo, req pro
 		cancel()
 	}()
 
-	entry, release, err := n.acquirePeerChunkConn(requestCtx, source)
-	if err != nil {
+	for attempt := 0; ; attempt++ {
+		entry, release, err := n.acquirePeerChunkConn(requestCtx, source)
+		if err != nil {
+			return protocol.ChunkData{}, err
+		}
+
+		entry.mu.Lock()
+		sess := entry.session
+		entry.mu.Unlock()
+		if sess == nil {
+			release()
+			return protocol.ChunkData{}, fmt.Errorf("p2p: lane %d to %s is not started: %w", entry.lane, source.ID, protocol.ErrP2PUnavailable)
+		}
+
+		logging.Infof("p2p: %s: chunk %s#%d requesting from %s (lane=%d relayed=%v addr=%v)",
+			n.selfID, req.FileID, req.Index, source.ID, entry.lane, sess.conn.Relayed(), sess.conn.Addr())
+
+		resp, err := sess.roundTrip(requestCtx, req)
+		release()
+		if err == nil {
+			n.countFetch(source.ID)
+			logging.Infof("p2p: %s: chunk %s#%d received from %s (%d bytes)", n.selfID, req.FileID, req.Index, source.ID, len(resp.Data))
+			return resp, nil
+		}
+		if !sess.isDead() {
+			// A valid protocol-level error (e.g. chunk unavailable): keep the
+			// lane, the wire stream is still healthy.
+			return protocol.ChunkData{}, err
+		}
+		n.dropLaneSession(entry, sess)
+		if attempt == 0 && requestCtx.Err() == nil {
+			// The lane broke (often an idle-closed seeder stream): redial once
+			// so a healthy peer is never penalised for a dead connection.
+			continue
+		}
 		return protocol.ChunkData{}, err
 	}
-	defer release()
-	conn := entry.conn
-	stopCancel := context.AfterFunc(requestCtx, func() { _ = conn.Close() })
-	logging.Infof("p2p: %s: chunk %s#%d requesting from %s (relayed=%v addr=%v)",
-		n.selfID, req.FileID, req.Index, source.ID, conn.Relayed(), conn.Addr())
-
-	if req.RoomID == "" {
-		req.RoomID = n.roomID
-	}
-	if req.RequesterID == "" {
-		req.RequesterID = n.selfID
-	}
-	reusable, resp, err := n.requestChunk(entry, source, req)
-	if !stopCancel() {
-		reusable = false
-		if err == nil {
-			err = requestCtx.Err()
-		}
-	}
-	if !reusable {
-		n.dropPeerChunkConn(entry, conn)
-	}
-	return resp, err
 }
 
 func (n *Node) poolFor(peerID string) *peerChunkPool {
@@ -791,13 +1063,15 @@ func (n *Node) poolFor(peerID string) *peerChunkPool {
 	if pool == nil {
 		pool = &peerChunkPool{}
 		for i := range pool.lanes {
-			pool.lanes[i] = &peerChunkConn{lane: i, gate: make(chan struct{}, 1)}
+			pool.lanes[i] = &peerChunkConn{lane: i, slots: make(chan struct{}, lanePipelineDepth)}
 		}
 		n.peerConns[peerID] = pool
 	}
 	return pool
 }
 
+// acquirePeerChunkConn picks a lane with a free pipeline slot and ensures its
+// session is running.
 func (n *Node) acquirePeerChunkConn(ctx context.Context, source protocol.PeerInfo) (*peerChunkConn, func(), error) {
 	if n.transport == nil {
 		return nil, nil, fmt.Errorf("p2p: data transport is not running: %w", protocol.ErrP2PUnavailable)
@@ -809,99 +1083,100 @@ func (n *Node) acquirePeerChunkConn(ctx context.Context, source protocol.PeerInf
 	pool := n.poolFor(source.ID)
 	start := int(n.laneSeq.Add(1) % uint64(protocol.StreamsPerPeer))
 
-	// Prefer an idle lane without blocking so several chunks to the same peer
-	// can proceed concurrently.
+	// Prefer a lane with a free pipeline slot without blocking so several
+	// chunks to the same peer can proceed concurrently on each lane.
+	var entry *peerChunkConn
 	for i := 0; i < protocol.StreamsPerPeer; i++ {
-		entry := pool.lanes[(start+i)%protocol.StreamsPerPeer]
+		cand := pool.lanes[(start+i)%protocol.StreamsPerPeer]
 		select {
-		case entry.gate <- struct{}{}:
-			return n.prepareLane(ctx, entry, source)
+		case cand.slots <- struct{}{}:
+			entry = cand
 		default:
 		}
+		if entry != nil {
+			break
+		}
 	}
 
-	// All lanes busy: wait for the next rotating lane.
-	entry := pool.lanes[start]
-	select {
-	case entry.gate <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+	if entry == nil {
+		// Every lane is at pipeline depth: wait for a slot on the next
+		// rotating lane.
+		entry = pool.lanes[start]
+		select {
+		case entry.slots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
 	}
-	return n.prepareLane(ctx, entry, source)
-}
 
-// prepareLane runs with entry.gate held: it dials the lane's connection on
-// first use and returns the lock release function.
-func (n *Node) prepareLane(ctx context.Context, entry *peerChunkConn, source protocol.PeerInfo) (*peerChunkConn, func(), error) {
-	release := func() { <-entry.gate }
-	if err := ctx.Err(); err != nil {
+	release := func() { <-entry.slots }
+	if err := n.ensureLane(ctx, entry, source); err != nil {
 		release()
 		return nil, nil, err
-	}
-	if entry.conn == nil {
-		peer := source
-		if peer.LocalAddr == "" {
-			peer.LocalAddr = n.addrs.Get(source.ID)
-		}
-		if peer.LocalAddr == "" {
-			release()
-			return nil, nil, fmt.Errorf("p2p: no data-plane address for %s: %w", source.ID, protocol.ErrP2PUnavailable)
-		}
-		conn, err := n.transport.GetPeerConnLane(ctx, peer, entry.lane)
-		if err != nil {
-			release()
-			logging.Errorf("p2p: %s: GetPeerConnLane(%s, lane=%d) failed: %v", n.selfID, source.ID, entry.lane, err)
-			return nil, nil, err
-		}
-		entry.conn = conn
-		entry.reader = bufio.NewReaderSize(conn, chunker.WireBufferSize)
-		entry.writer = bufio.NewWriterSize(conn, chunker.WireBufferSize)
-		logging.Infof("p2p: %s: opened reusable chunk lane %d to %s (relayed=%v addr=%v)",
-			n.selfID, entry.lane, source.ID, conn.Relayed(), conn.Addr())
 	}
 	return entry, release, nil
 }
 
-func (n *Node) requestChunk(entry *peerChunkConn, source protocol.PeerInfo, req protocol.ChunkRequest) (bool, protocol.ChunkData, error) {
-	if err := chunker.WriteChunkRequest(entry.writer, req); err != nil {
-		logging.Errorf("p2p: %s: send chunk request %s#%d to %s failed: %v", n.selfID, req.FileID, req.Index, source.ID, err)
-		return false, protocol.ChunkData{}, fmt.Errorf("p2p: send chunk request to %s: %w", source.ID, err)
+// ensureLane dials a lane's connection on first use (or after its previous
+// session died). Concurrent callers on the same lane wait for one dial.
+func (n *Node) ensureLane(ctx context.Context, entry *peerChunkConn, source protocol.PeerInfo) error {
+	entry.mu.Lock()
+	if s := entry.session; s != nil && !s.isDead() {
+		entry.mu.Unlock()
+		return nil
 	}
-	if err := entry.writer.Flush(); err != nil {
-		logging.Errorf("p2p: %s: flush chunk request %s#%d to %s failed: %v", n.selfID, req.FileID, req.Index, source.ID, err)
-		return false, protocol.ChunkData{}, fmt.Errorf("p2p: flush chunk request to %s: %w", source.ID, err)
-	}
+	entry.mu.Unlock()
 
-	msgType, payload, err := chunker.ReadChunkMessage(entry.reader)
+	entry.dialMu.Lock()
+	defer entry.dialMu.Unlock()
+
+	entry.mu.Lock()
+	if s := entry.session; s != nil && !s.isDead() {
+		entry.mu.Unlock()
+		return nil
+	}
+	entry.session = nil
+	entry.mu.Unlock()
+
+	conn, err := n.dialLane(ctx, source, entry.lane)
 	if err != nil {
-		logging.Errorf("p2p: %s: read chunk response %s#%d from %s failed: %v", n.selfID, req.FileID, req.Index, source.ID, err)
-		return false, protocol.ChunkData{}, fmt.Errorf("p2p: read chunk response from %s: %w", source.ID, err)
+		return err
 	}
-	switch msgType {
-	case chunker.WireTypeData:
-		resp, err := chunker.DecodeChunkData(payload)
-		if err != nil {
-			return false, protocol.ChunkData{}, fmt.Errorf("p2p: decode chunk data from %s: %w", source.ID, err)
-		}
-		n.countFetch(source.ID)
-		logging.Infof("p2p: %s: chunk %s#%d received from %s (%d bytes)", n.selfID, req.FileID, req.Index, source.ID, len(resp.Data))
-		return true, resp, nil
-	case chunker.WireTypeError:
-		errStr := string(payload)
-		logging.Warnf("p2p: %s: peer %s reported chunk %s#%d unavailable: %s", n.selfID, source.ID, req.FileID, req.Index, errStr)
-		return true, protocol.ChunkData{}, fmt.Errorf("p2p: %s: %w", errStr, protocol.ErrChunkUnavailable)
-	default:
-		return false, protocol.ChunkData{}, fmt.Errorf("p2p: peer %s returned unexpected message type %d: %w", source.ID, msgType, protocol.ErrInvalidMessage)
-	}
+	sess := newLaneSession(entry.lane, conn)
+	sess.start()
+
+	entry.mu.Lock()
+	entry.session = sess
+	entry.mu.Unlock()
+	logging.Infof("p2p: %s: opened reusable chunk lane %d to %s (relayed=%v addr=%v)",
+		n.selfID, entry.lane, source.ID, conn.Relayed(), conn.Addr())
+	return nil
 }
 
-func (n *Node) dropPeerChunkConn(entry *peerChunkConn, conn protocol.PeerConn) {
-	if entry.conn == conn {
-		entry.conn = nil
-		entry.reader = nil
-		entry.writer = nil
-		_ = conn.Close()
+// dialLane opens a fresh encrypted PeerConn for the lane.
+func (n *Node) dialLane(ctx context.Context, source protocol.PeerInfo, lane int) (protocol.PeerConn, error) {
+	peer := source
+	if peer.LocalAddr == "" {
+		peer.LocalAddr = n.addrs.Get(source.ID)
 	}
+	if peer.LocalAddr == "" {
+		return nil, fmt.Errorf("p2p: no data-plane address for %s: %w", source.ID, protocol.ErrP2PUnavailable)
+	}
+	conn, err := n.transport.GetPeerConnLane(ctx, peer, lane)
+	if err != nil {
+		logging.Errorf("p2p: %s: GetPeerConnLane(%s, lane=%d) failed: %v", n.selfID, source.ID, lane, err)
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (n *Node) dropLaneSession(entry *peerChunkConn, sess *laneSession) {
+	sess.fail(fmt.Errorf("p2p: lane %d: session dropped after error", entry.lane))
+	entry.mu.Lock()
+	if entry.session == sess {
+		entry.session = nil
+	}
+	entry.mu.Unlock()
 }
 
 // acceptLoop serves inbound encrypted PeerConns. A single aborted transfer (a
@@ -930,46 +1205,92 @@ func (n *Node) acceptLoop() {
 	}
 }
 
+// chunkReadPool reuses the 512 KiB read buffer used by serveChunk so a long
+// transfer does not allocate a fresh chunk buffer for every request.
+var chunkReadPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, protocol.ChunkSize)
+		return &buf
+	},
+}
+
+// serveItem is one decoded inbound request (or a framing error to report back)
+// queued from serveChunk's reader goroutine to its writer loop.
+type serveItem struct {
+	req    protocol.ChunkRequest
+	errMsg string
+}
+
 // serveChunk processes chunk requests until the peer closes the persistent
-// connection, buffering frames to reduce small writes on QUIC and relay.
+// connection. A reader goroutine decodes framed requests continuously while the
+// main loop answers them in order, so a pipelined client keeps the lane busy.
 func (n *Node) serveChunk(ctx context.Context, conn protocol.PeerConn) {
-	defer conn.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
+
 	reader := bufio.NewReaderSize(conn, chunker.WireBufferSize)
 	writer := bufio.NewWriterSize(conn, chunker.WireBufferSize)
-	for {
-		msgType, payload, err := chunker.ReadChunkMessage(reader)
-		if err != nil {
-			if err != io.EOF && err != io.ErrUnexpectedEOF {
-				logging.Warnf("p2p: %s: reading chunk request from %s (relayed=%v) failed: %v",
-					n.selfID, conn.PeerID(), conn.Relayed(), err)
+
+	items := make(chan serveItem, 8)
+	readDone := make(chan struct{})
+	stop := make(chan struct{})
+
+	go func() {
+		defer close(readDone)
+		defer close(items)
+		for {
+			readStop := setReadDeadline(conn, chunker.WireTimeout)
+			msgType, payload, err := chunker.ReadChunkMessage(reader)
+			readStop()
+			if err != nil {
+				if err != io.EOF && err != io.ErrUnexpectedEOF {
+					logging.Warnf("p2p: %s: reading chunk request from %s (relayed=%v) failed: %v",
+						n.selfID, conn.PeerID(), conn.Relayed(), err)
+				}
+				return
 			}
-			return
+			var item serveItem
+			if msgType != chunker.WireTypeRequest {
+				logging.Warnf("p2p: %s: unexpected wire message type %d from %s", n.selfID, msgType, conn.PeerID())
+				item.errMsg = "unexpected message type; expected chunk request"
+			} else if err := json.Unmarshal(payload, &item.req); err != nil {
+				logging.Warnf("p2p: %s: decoding chunk request from %s failed: %v", n.selfID, conn.PeerID(), err)
+				item.errMsg = fmt.Sprintf("malformed request: %v", err)
+			}
+			select {
+			case items <- item:
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			}
 		}
-		if msgType != chunker.WireTypeRequest {
-			logging.Warnf("p2p: %s: unexpected wire message type %d from %s", n.selfID, msgType, conn.PeerID())
-			if err := chunker.WriteChunkError(writer, "unexpected message type; expected chunk request"); err != nil || writer.Flush() != nil {
+	}()
+
+	defer func() {
+		close(stop)
+		_ = conn.Close()
+		<-readDone
+	}()
+
+	for item := range items {
+		if item.errMsg != "" {
+			if !n.writeServeError(conn, writer, item.errMsg) {
 				return
 			}
 			continue
 		}
-		var req protocol.ChunkRequest
-		if err := json.Unmarshal(payload, &req); err != nil {
-			logging.Warnf("p2p: %s: decoding chunk request from %s failed: %v", n.selfID, conn.PeerID(), err)
-			if err := chunker.WriteChunkError(writer, fmt.Sprintf("malformed request: %v", err)); err != nil || writer.Flush() != nil {
-				return
-			}
-			continue
-		}
+		req := item.req
 		n.countServe(conn.PeerID())
 		logging.Infof("p2p: %s: serve chunk %s#%d to %s (relayed=%v)",
 			n.selfID, req.FileID, req.Index, conn.PeerID(), conn.Relayed())
 
-		data, err := n.chunks.ReadChunk(req.FileID, req.Index)
+		bufPtr := chunkReadPool.Get().(*[]byte)
+		data, err := n.chunks.ReadChunkInto(req.FileID, req.Index, *bufPtr)
 		if err != nil {
+			chunkReadPool.Put(bufPtr)
 			logging.Warnf("p2p: %s: ReadChunk %s#%d for %s failed: %v", n.selfID, req.FileID, req.Index, conn.PeerID(), err)
-			if err := chunker.WriteChunkError(writer, err.Error()); err != nil || writer.Flush() != nil {
+			if !n.writeServeError(conn, writer, err.Error()) {
 				return
 			}
 			continue
@@ -983,19 +1304,45 @@ func (n *Node) serveChunk(ctx context.Context, conn protocol.PeerConn) {
 			SHA256:   hex.EncodeToString(sum[:]),
 			SenderID: n.selfID,
 		}
-		if err := chunker.WriteChunkData(writer, resp); err != nil {
-			logging.Errorf("p2p: %s: write chunk data %s#%d to %s failed: %v",
-				n.selfID, req.FileID, req.Index, conn.PeerID(), err)
-			return
-		}
-		if err := writer.Flush(); err != nil {
-			logging.Errorf("p2p: %s: flush chunk data %s#%d to %s failed: %v",
-				n.selfID, req.FileID, req.Index, conn.PeerID(), err)
+		ok := n.writeServeData(conn, writer, resp)
+		chunkReadPool.Put(bufPtr)
+		if !ok {
 			return
 		}
 		logging.Infof("p2p: %s: served chunk %s#%d to %s (%d bytes)",
 			n.selfID, req.FileID, req.Index, conn.PeerID(), len(data))
 	}
+}
+
+// writeServeData sends one ChunkData frame with a bounded write deadline.
+func (n *Node) writeServeData(conn protocol.PeerConn, writer *bufio.Writer, resp protocol.ChunkData) bool {
+	stop := setWriteDeadline(conn, chunker.WireTimeout)
+	err := chunker.WriteChunkData(writer, resp)
+	if err == nil {
+		err = writer.Flush()
+	}
+	stop()
+	if err != nil {
+		logging.Errorf("p2p: %s: write chunk data %s#%d to %s failed: %v",
+			n.selfID, resp.FileID, resp.Index, conn.PeerID(), err)
+		return false
+	}
+	return true
+}
+
+// writeServeError sends one WireTypeError frame with a bounded write deadline.
+func (n *Node) writeServeError(conn protocol.PeerConn, writer *bufio.Writer, msg string) bool {
+	stop := setWriteDeadline(conn, chunker.WireTimeout)
+	err := chunker.WriteChunkError(writer, msg)
+	if err == nil {
+		err = writer.Flush()
+	}
+	stop()
+	if err != nil {
+		logging.Errorf("p2p: %s: write chunk error to %s failed: %v", n.selfID, conn.PeerID(), err)
+		return false
+	}
+	return true
 }
 
 // Close tears the node down. It is safe to call twice.
@@ -1043,13 +1390,12 @@ func (n *Node) closePeerChunkConns() {
 	n.peerConnMu.Unlock()
 
 	for _, entry := range entries {
-		entry.gate <- struct{}{}
-		if entry.conn != nil {
-			_ = entry.conn.Close()
-			entry.conn = nil
-			entry.reader = nil
-			entry.writer = nil
+		entry.mu.Lock()
+		sess := entry.session
+		entry.session = nil
+		entry.mu.Unlock()
+		if sess != nil {
+			sess.fail(fmt.Errorf("p2p: node closed"))
 		}
-		<-entry.gate
 	}
 }

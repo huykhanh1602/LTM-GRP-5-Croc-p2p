@@ -52,16 +52,12 @@ const (
 	defaultSTUNTimeout      = 3 * time.Second
 	defaultDialTimeout      = 10 * time.Second
 	defaultLANTimeout       = 500 * time.Millisecond
-	defaultHolePunchTimeout = 4 * time.Second
+	defaultHolePunchTimeout = 2 * time.Second
 	defaultPunchInterval    = 100 * time.Millisecond
 
 	// natKeepaliveInterval refreshes the shared UDP socket's NAT mapping by
 	// sending a tiny datagram to the STUN server that answered discovery.
 	natKeepaliveInterval = 15 * time.Second
-
-	// relayPreferenceTTL remembers a peer that recently needed the relay
-	// fallback so subsequent chunk requests skip the slow direct attempts.
-	relayPreferenceTTL = 30 * time.Second
 
 	// controlSignalTimeout bounds a best-effort control-plane signal send.
 	controlSignalTimeout = 8 * time.Second
@@ -76,6 +72,18 @@ const (
 // RelayDialFunc opens a raw relay tunnel for the given relay address and room
 // name. It is a field on Transport so tests can inject an in-process relay.
 type RelayDialFunc func(ctx context.Context, relayAddr, room string) (io.ReadWriteCloser, error)
+
+// transportChoice is the data-plane transport pinned for a peer for the whole
+// session. Once a peer is reachable over direct QUIC or the relay, later lanes
+// and re-dials reuse that choice instead of re-running the slow LAN +
+// hole-punch probes.
+type transportChoice uint8
+
+const (
+	choiceUnknown transportChoice = iota
+	choiceDirect
+	choiceRelay
+)
 
 // Transport is the default protocol.TransportProvider implementation.
 var _ protocol.TransportProvider = (*Transport)(nil)
@@ -139,9 +147,12 @@ type Transport struct {
 	acceptCancel context.CancelFunc
 	wg           sync.WaitGroup
 
-	relayLockMu    sync.Mutex
-	relaySlots     map[relaySlotKey]chan struct{}
-	relayPreferred map[string]time.Time
+	relayLockMu sync.Mutex
+	relaySlots  map[relaySlotKey]chan struct{}
+	// pinned records the transport chosen for each peer for the entire session
+	// (direct or relay). It never expires, which prevents the periodic
+	// relay->direct->relay re-probing that used to cost 4.5s of dead air.
+	pinned map[string]transportChoice
 }
 
 // Endpoints is the result of a discovery pass.
@@ -783,7 +794,7 @@ func (t *Transport) GetPeerConn(ctx context.Context, peer protocol.PeerInfo) (pr
 
 // GetPeerConnLane is GetPeerConn for a specific data-plane lane. Each lane gets
 // its own independent QUIC stream (on a shared direct QUIC connection) or its
-// own relay TCP tunnel, so up to StreamsPerPeer chunks can fly to one peer at
+// own relay TCP tunnel, so up to StreamsPerPeer lanes can fly to one peer at
 // the same time.
 func (t *Transport) GetPeerConnLane(ctx context.Context, peer protocol.PeerInfo, lane int) (protocol.PeerConn, error) {
 	if peer.ID == "" {
@@ -796,14 +807,37 @@ func (t *Transport) GetPeerConnLane(ctx context.Context, peer protocol.PeerInfo,
 		return nil, err
 	}
 
-	// Fast path: a recent relay fallback means direct attempts are unlikely to
-	// work, so skip them (saves seconds per chunk on hard NATs).
-	if t.relayPreferredFor(peer.ID) {
-		logging.Infof("transport: %s -> %s: relay preferred (recent fallback), using relay lane=%d", t.SelfID, peer.ID, lane)
+	// Session pinning: once a peer's transport is known, every additional lane
+	// and every re-dial uses the same path. In particular a relay-pinned peer
+	// never re-runs the slow LAN (0.5s) + hole-punch (2s) probe again, so the
+	// periodic 4-5s dead-air gap disappears.
+	switch t.pinnedChoice(peer.ID) {
+	case choiceRelay:
+		logging.Infof("transport: %s -> %s: relay pinned for session, using relay lane=%d", t.SelfID, peer.ID, lane)
+		return t.dialRelayPeer(ctx, peer, lane)
+	case choiceDirect:
+		if conn, err := t.tryDirect(ctx, peer, lane); err == nil {
+			return conn, nil
+		} else {
+			logging.Warnf("transport: %s -> %s: pinned direct failed (%v), switching session to relay", t.SelfID, peer.ID, err)
+		}
+		t.pinChoice(peer.ID, choiceRelay)
 		return t.dialRelayPeer(ctx, peer, lane)
 	}
 
-	// Step 1: LAN priority with a short timeout.
+	// Unknown peer: probe once, then pin whichever transport worked.
+	if conn, err := t.tryDirect(ctx, peer, lane); err == nil {
+		t.pinChoice(peer.ID, choiceDirect)
+		return conn, nil
+	}
+	t.pinChoice(peer.ID, choiceRelay)
+	logging.Infof("transport: %s -> %s: falling back to croc relay lane=%d", t.SelfID, peer.ID, lane)
+	return t.dialRelayPeer(ctx, peer, lane)
+}
+
+// tryDirect attempts the direct strategies in order (LAN, then STUN-assisted
+// UDP hole punching) and returns the first PeerConn that succeeds.
+func (t *Transport) tryDirect(ctx context.Context, peer protocol.PeerInfo, lane int) (protocol.PeerConn, error) {
 	if peer.LocalAddr != "" {
 		if conn, err := t.directStream(ctx, peer, peer.LocalAddr, t.lanTimeout(), false); err == nil {
 			logging.Infof("transport: %s -> %s: direct QUIC (LAN %s) lane=%d succeeded", t.SelfID, peer.ID, peer.LocalAddr, lane)
@@ -812,29 +846,17 @@ func (t *Transport) GetPeerConnLane(ctx context.Context, peer protocol.PeerInfo,
 			logging.Warnf("transport: %s -> %s: LAN direct (%s) failed: %v", t.SelfID, peer.ID, peer.LocalAddr, err)
 		}
 	}
-
-	// Step 2: STUN-assisted simultaneous UDP hole punching. Signal the remote
-	// peer so it fires probes towards our public mapping at the same time.
-	punchFailed := false
 	if peer.Addr != "" {
 		t.sendPunchSyn(peer)
 		if conn, err := t.directStream(ctx, peer, peer.Addr, t.holePunchTimeout(), true); err == nil {
 			logging.Infof("transport: %s -> %s: STUN hole punching (%s) lane=%d succeeded", t.SelfID, peer.ID, peer.Addr, lane)
 			return conn, nil
 		} else {
-			punchFailed = true
 			logging.Warnf("transport: %s -> %s: STUN hole punching (%s) failed: %v", t.SelfID, peer.ID, peer.Addr, err)
+			return nil, err
 		}
 	}
-
-	// Step 3: relay fallback. Only remember the relay preference when hole
-	// punching was actually attempted and failed (a peer with no public address
-	// or a LAN failure alone is not proof the NAT is hard).
-	if punchFailed {
-		t.markRelayPreferred(peer.ID)
-	}
-	logging.Infof("transport: %s -> %s: falling back to croc relay lane=%d", t.SelfID, peer.ID, lane)
-	return t.dialRelayPeer(ctx, peer, lane)
+	return nil, fmt.Errorf("transport: peer %s has no direct address", peer.ID)
 }
 
 // directStream opens one stream on the cached direct QUIC connection to peer,
@@ -1397,27 +1419,22 @@ func wrapRelease(release func()) func() {
 	return func() { once.Do(release) }
 }
 
-func (t *Transport) markRelayPreferred(peerID string) {
+// pinChoice records the transport chosen for peerID for the rest of the
+// session. It never expires: a peer that needed the relay keeps using it so the
+// slow direct probes are not repeated every few seconds.
+func (t *Transport) pinChoice(peerID string, choice transportChoice) {
 	t.relayLockMu.Lock()
 	defer t.relayLockMu.Unlock()
-	if t.relayPreferred == nil {
-		t.relayPreferred = make(map[string]time.Time)
+	if t.pinned == nil {
+		t.pinned = make(map[string]transportChoice)
 	}
-	t.relayPreferred[peerID] = time.Now()
+	t.pinned[peerID] = choice
 }
 
-func (t *Transport) relayPreferredFor(peerID string) bool {
+func (t *Transport) pinnedChoice(peerID string) transportChoice {
 	t.relayLockMu.Lock()
 	defer t.relayLockMu.Unlock()
-	ts, ok := t.relayPreferred[peerID]
-	if !ok {
-		return false
-	}
-	if time.Since(ts) > relayPreferenceTTL {
-		delete(t.relayPreferred, peerID)
-		return false
-	}
-	return true
+	return t.pinned[peerID]
 }
 
 // relayRoomName builds the deterministic data-room name shared by both peers,
@@ -1488,12 +1505,17 @@ func defaultRelayDial(ctx context.Context, relayAddr, room string) (io.ReadWrite
 
 // commStream adapts croc's message-framed comm.Comm to io.ReadWriteCloser.
 type commStream struct {
-	comm *comm.Comm
-	mu   sync.Mutex
-	buf  []byte
+	comm    *comm.Comm
+	mu      sync.Mutex // guards buf
+	writeMu sync.Mutex // serializes comm.Send frames on the relay tunnel
+	buf     []byte
 }
 
 func (s *commStream) Write(p []byte) (int, error) {
+	// comm.Send writes a length-prefixed frame to the TCP socket. Serialize
+	// concurrent writers so frames never interleave on the relay tunnel.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	chunk := append([]byte(nil), p...)
 	if err := s.comm.Send(chunk); err != nil {
 		return 0, err
@@ -1530,6 +1552,18 @@ func (s *commStream) Close() error {
 	return nil
 }
 
+func (s *commStream) SetDeadline(t time.Time) error {
+	return s.comm.Connection().SetDeadline(t)
+}
+
+func (s *commStream) SetReadDeadline(t time.Time) error {
+	return s.comm.Connection().SetReadDeadline(t)
+}
+
+func (s *commStream) SetWriteDeadline(t time.Time) error {
+	return s.comm.Connection().SetWriteDeadline(t)
+}
+
 // ---------------------------------------------------------------------------
 // E2EE-wrapped PeerConn
 // ---------------------------------------------------------------------------
@@ -1558,6 +1592,27 @@ type peerConn struct {
 
 func (p *peerConn) Read(b []byte) (int, error)  { return p.rw.Read(b) }
 func (p *peerConn) Write(b []byte) (int, error) { return p.rw.Write(b) }
+
+func (p *peerConn) SetDeadline(t time.Time) error {
+	if d, ok := p.rw.(interface{ SetDeadline(time.Time) error }); ok {
+		return d.SetDeadline(t)
+	}
+	return nil
+}
+
+func (p *peerConn) SetReadDeadline(t time.Time) error {
+	if d, ok := p.rw.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (p *peerConn) SetWriteDeadline(t time.Time) error {
+	if d, ok := p.rw.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return nil
+}
 
 func (p *peerConn) Close() error {
 	err := p.rw.Close()
@@ -1597,15 +1652,17 @@ func (s *secureStream) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("transport: secure frame too large (%d bytes)", len(ciphertext))
 	}
 
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(ciphertext)))
+	// Coalesce the 4-byte length header and the ciphertext into one buffer so
+	// the underlying transport sees a single Write. On the relay path this
+	// turns a 512 KiB chunk into one croc message instead of two (a 4-byte one
+	// plus the payload).
+	frame := make([]byte, 4+len(ciphertext))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(ciphertext)))
+	copy(frame[4:], ciphertext)
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if _, err := s.rw.Write(header[:]); err != nil {
-		return 0, err
-	}
-	if _, err := s.rw.Write(ciphertext); err != nil {
+	if _, err := s.rw.Write(frame); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -1641,6 +1698,27 @@ func (s *secureStream) Read(p []byte) (int, error) {
 }
 
 func (s *secureStream) Close() error { return s.rw.Close() }
+
+func (s *secureStream) SetDeadline(t time.Time) error {
+	if d, ok := s.rw.(interface{ SetDeadline(time.Time) error }); ok {
+		return d.SetDeadline(t)
+	}
+	return nil
+}
+
+func (s *secureStream) SetReadDeadline(t time.Time) error {
+	if d, ok := s.rw.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (s *secureStream) SetWriteDeadline(t time.Time) error {
+	if d, ok := s.rw.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return nil
+}
 
 // ---------------------------------------------------------------------------
 // Shutdown

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
@@ -28,8 +29,10 @@ const (
 	// memory allocation on malformed or malicious inputs.
 	maxWireFrame = 16 << 20
 
-	// defaultWireTimeout is the default I/O deadline for individual chunk requests.
-	defaultWireTimeout = 15 * time.Second
+	// WireTimeout is the default I/O deadline applied to an individual chunk
+	// request or response frame. Without it a stalled peer could pin a lane
+	// forever; callers set it on the connection around each frame read/write.
+	WireTimeout = 15 * time.Second
 	// WireBufferSize reduces small read/write calls on persistent chunk streams.
 	WireBufferSize = 64 * 1024
 
@@ -56,6 +59,17 @@ func WriteChunkRequest(w io.Writer, req protocol.ChunkRequest) error {
 // The whole frame is assembled into one contiguous buffer and written with a
 // single Write call, so a 512 KiB chunk becomes exactly one AES-256-GCM frame
 // on the encrypted stream instead of a dozen small ones.
+// wireFramePool reuses the large contiguous frame buffer that WriteChunkData
+// hands to a single Write call. A 512 KiB chunk is assembled once and then sent;
+// returning the buffer to the pool removes one ~512 KiB allocation per served
+// chunk, which matters because serveChunk runs this on every chunk of a transfer.
+var wireFramePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, protocol.ChunkSize+512)
+		return &buf
+	},
+}
+
 func WriteChunkData(w io.Writer, data protocol.ChunkData) error {
 	fileID := []byte(data.FileID)
 	if len(fileID) > 0xffff {
@@ -67,7 +81,19 @@ func WriteChunkData(w io.Writer, data protocol.ChunkData) error {
 		return fmt.Errorf("chunker wire: frame too large (%d bytes)", bodyLen)
 	}
 	total := 4 + bodyLen
-	buf := make([]byte, total)
+
+	framePtr := wireFramePool.Get().(*[]byte)
+	buf := *framePtr
+	if cap(buf) < total {
+		buf = make([]byte, total)
+	} else {
+		buf = buf[:total]
+	}
+	defer func() {
+		*framePtr = buf[:0]
+		wireFramePool.Put(framePtr)
+	}()
+
 	binary.BigEndian.PutUint32(buf[0:4], uint32(bodyLen))
 	off := 4
 	buf[off] = WireTypeData

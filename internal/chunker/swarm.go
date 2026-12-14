@@ -36,10 +36,13 @@ const (
 	// hostile FILE_ANNOUNCE cannot make us allocate absurd buffers.
 	maxChunkSize = 64 << 20
 
-	// defaultWorkers lets several peers each run StreamsPerPeer (4) chunks in
-	// parallel: with 16 workers up to 4 chunks fly to each of 4 peers at once.
-	defaultWorkers      = 16
-	defaultPeerInflight = protocol.StreamsPerPeer
+	// defaultWorkers lets several peers each run StreamsPerPeer (4) lanes in
+	// parallel. With 16 workers up to 16 chunks can fly to one peer at once
+	// (4 lanes × 4 in-flight per lane kept by the p2p data-plane pipeline).
+	defaultWorkers = 16
+	// defaultPeerInflight matches the data-plane pipeline capacity per peer:
+	// StreamsPerPeer lanes × a per-lane pipeline depth of 4.
+	defaultPeerInflight = 16
 
 	// Limits for peer announcements that arrive before the file is registered
 	// (see pendingFile). They bound memory because the data comes from the network.
@@ -280,52 +283,41 @@ func (m *Manager) ReadChunk(fileID string, index uint32) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateChunkIndex(state, index); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, state.chunkLen(index))
+	return state.readChunk(index, buf)
+}
+
+// ReadChunkInto fills dst with the bytes of an owned chunk and returns dst[:n]
+// (n is the real chunk length). It lets a hot path such as serveChunk reuse a
+// pooled buffer instead of allocating a fresh 512 KiB slice for every chunk.
+// dst must be at least chunkLen(index) bytes long.
+func (m *Manager) ReadChunkInto(fileID string, index uint32, dst []byte) ([]byte, error) {
+	state, err := m.state(fileID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateChunkIndex(state, index); err != nil {
+		return nil, err
+	}
+	n := int(state.chunkLen(index))
+	if len(dst) < n {
+		return nil, fmt.Errorf("chunker: buffer of %d bytes too small for chunk %d (%d bytes): %w", len(dst), index, n, protocol.ErrInvalidMessage)
+	}
+	return state.readChunk(index, dst[:n])
+}
+
+// validateChunkIndex reports whether chunk index can be served from state.
+func validateChunkIndex(state *fileState, index uint32) error {
 	if index >= state.meta.NumChunks {
-		return nil, fmt.Errorf("chunker: chunk %d out of range (file has %d): %w", index, state.meta.NumChunks, protocol.ErrInvalidMessage)
+		return fmt.Errorf("chunker: chunk %d out of range (file has %d): %w", index, state.meta.NumChunks, protocol.ErrInvalidMessage)
 	}
 	if !state.has(index) {
-		return nil, fmt.Errorf("chunker: chunk %d of %s not owned: %w", index, fileID, protocol.ErrChunkUnavailable)
+		return fmt.Errorf("chunker: chunk %d of %s not owned: %w", index, state.meta.ID, protocol.ErrChunkUnavailable)
 	}
-
-	buf := make([]byte, state.chunkLen(index))
-	if len(buf) == 0 {
-		return buf, nil
-	}
-	state.fileMu.RLock()
-	file := state.file
-	path := state.path
-	if file != nil {
-		n, err := file.ReadAt(buf, int64(index)*int64(state.meta.ChunkSize))
-		state.fileMu.RUnlock()
-		if n < len(buf) {
-			if err == nil || err == io.EOF {
-				err = io.ErrUnexpectedEOF
-			}
-			return nil, fmt.Errorf("chunker: read chunk %d: %w", index, err)
-		}
-		return buf, nil
-	}
-	state.fileMu.RUnlock()
-
-	// A completed download is released at its final output path (so Windows
-	// does not keep the user's destination file locked). Open it just for this
-	// read and close it again.
-	if path == "" {
-		return nil, fmt.Errorf("chunker: read chunk %d: no backing file: %w", index, protocol.ErrP2PUnavailable)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("chunker: read chunk %d: open %s: %w", index, path, err)
-	}
-	defer func() { _ = f.Close() }()
-	n, err := f.ReadAt(buf, int64(index)*int64(state.meta.ChunkSize))
-	if n < len(buf) {
-		if err == nil || err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, fmt.Errorf("chunker: read chunk %d: %w", index, err)
-	}
-	return buf, nil
+	return nil
 }
 
 // VerifyChunk compares data against a hex-encoded SHA-256 digest.
@@ -851,6 +843,49 @@ func (s *fileState) chunkLen(index uint32) int64 {
 	return n
 }
 
+// readChunk reads chunk index into buf (already sized to the chunk length) from
+// the backing file, falling back to opening the final path on demand.
+func (s *fileState) readChunk(index uint32, buf []byte) ([]byte, error) {
+	if len(buf) == 0 {
+		return buf, nil
+	}
+	s.fileMu.RLock()
+	file := s.file
+	path := s.path
+	if file != nil {
+		n, err := file.ReadAt(buf, int64(index)*int64(s.meta.ChunkSize))
+		s.fileMu.RUnlock()
+		if n < len(buf) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("chunker: read chunk %d: %w", index, err)
+		}
+		return buf, nil
+	}
+	s.fileMu.RUnlock()
+
+	// A completed download is released at its final output path (so Windows
+	// does not keep the user's destination file locked). Open it just for this
+	// read and close it again.
+	if path == "" {
+		return nil, fmt.Errorf("chunker: read chunk %d: no backing file: %w", index, protocol.ErrP2PUnavailable)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("chunker: read chunk %d: open %s: %w", index, path, err)
+	}
+	defer func() { _ = f.Close() }()
+	n, err := f.ReadAt(buf, int64(index)*int64(s.meta.ChunkSize))
+	if n < len(buf) {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("chunker: read chunk %d: %w", index, err)
+	}
+	return buf, nil
+}
+
 func (s *fileState) has(index uint32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -868,6 +903,23 @@ func (s *fileState) peerHas(peerID string, index uint32) bool {
 		return true
 	}
 	return bs.Test(uint(index))
+}
+
+// snapshotPeers returns a cloned copy of every peer bitfield under one lock so a
+// caller can evaluate many (peer, chunk) pairs without re-locking state.mu for
+// each one. A peer with no known bitfield is absent from the map and therefore
+// still assumed to own every chunk, matching peerHas.
+func (s *fileState) snapshotPeers() map[string]*bitset.BitSet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.peers) == 0 {
+		return nil
+	}
+	out := make(map[string]*bitset.BitSet, len(s.peers))
+	for id, bs := range s.peers {
+		out[id] = bs.Clone()
+	}
+	return out
 }
 
 // verify checks data against the sharer-published hash of chunk index.

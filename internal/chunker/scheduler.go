@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bits-and-blooms/bitset"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
@@ -351,6 +352,17 @@ func (s *scheduler) next(ctx context.Context) (*task, error) {
 	}
 }
 
+// peerHasSnapshot reports whether a peer is believed to own index using a
+// snapshot map produced by fileState.snapshotPeers. An unknown peer is absent
+// from the map and therefore assumed to own every chunk, matching peerHas.
+func peerHasSnapshot(snapshot map[string]*bitset.BitSet, peerID string, index uint32) bool {
+	bs, ok := snapshot[peerID]
+	if !ok {
+		return true
+	}
+	return bs.Test(uint(index))
+}
+
 // pickLocked chooses the rarest missing chunk that some peer can serve right
 // now. wait is how long until a chunk that is backing off becomes eligible.
 func (s *scheduler) pickLocked(now time.Time) (t *task, wait time.Duration) {
@@ -360,11 +372,16 @@ func (s *scheduler) pickLocked(now time.Time) (t *task, wait time.Duration) {
 		bestAvail = int(^uint(0) >> 1)
 		gaveUp    bool
 	)
+	// Snapshot every peer's bitfield once per pick instead of locking state.mu
+	// for every (need chunk × peer) pair. On a large file the old code acquired
+	// that lock thousands of times per scheduling decision, stalling all 16
+	// workers contending on s.mu.
+	peerBits := s.state.snapshotPeers()
 	for index := range s.need {
 		avail := 0
 		var free *dlPeer
 		for _, p := range s.peers {
-			if p.dead || s.attempts[index][p.info.ID] >= maxAttemptsPerPeer || !s.state.peerHas(p.info.ID, index) {
+			if p.dead || s.attempts[index][p.info.ID] >= maxAttemptsPerPeer || !peerHasSnapshot(peerBits, p.info.ID, index) {
 				continue
 			}
 			avail++
