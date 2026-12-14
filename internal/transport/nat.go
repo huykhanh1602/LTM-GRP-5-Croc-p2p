@@ -158,10 +158,14 @@ func New() *Transport {
 
 func defaultQUICConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout: 10 * time.Second,
-		MaxIdleTimeout:       30 * time.Second,
-		KeepAlivePeriod:      15 * time.Second,
-		MaxIncomingStreams:   128,
+		HandshakeIdleTimeout:           10 * time.Second,
+		MaxIdleTimeout:                 30 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
+		MaxIncomingStreams:             128,
+		InitialStreamReceiveWindow:     4 * 1024 * 1024,
+		MaxStreamReceiveWindow:         16 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
 	}
 }
 
