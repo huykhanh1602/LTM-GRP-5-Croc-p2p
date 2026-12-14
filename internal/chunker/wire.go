@@ -1,6 +1,7 @@
 package chunker
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -29,6 +30,8 @@ const (
 
 	// defaultWireTimeout is the default I/O deadline for individual chunk requests.
 	defaultWireTimeout = 15 * time.Second
+	// WireBufferSize reduces small read/write calls on persistent chunk streams.
+	WireBufferSize = 64 * 1024
 )
 
 // WriteChunkRequest serializes and writes a ChunkRequest frame to w.
@@ -97,6 +100,8 @@ func writeFrame(w io.Writer, msgType byte, payload []byte) error {
 // It serves chunks until the client closes the connection or an unrecoverable error occurs.
 func ServePeer(ctx context.Context, conn io.ReadWriteCloser, m *Manager) error {
 	defer conn.Close()
+	reader := bufio.NewReaderSize(conn, WireBufferSize)
+	writer := bufio.NewWriterSize(conn, WireBufferSize)
 
 	for {
 		select {
@@ -105,7 +110,7 @@ func ServePeer(ctx context.Context, conn io.ReadWriteCloser, m *Manager) error {
 		default:
 		}
 
-		msgType, payload, err := ReadChunkMessage(conn)
+		msgType, payload, err := ReadChunkMessage(reader)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return nil
@@ -114,13 +119,23 @@ func ServePeer(ctx context.Context, conn io.ReadWriteCloser, m *Manager) error {
 		}
 
 		if msgType != WireTypeRequest {
-			_ = WriteChunkError(conn, "unexpected message type; expected chunk request")
+			if err := WriteChunkError(writer, "unexpected message type; expected chunk request"); err != nil {
+				return err
+			}
+			if err := writer.Flush(); err != nil {
+				return err
+			}
 			continue
 		}
 
 		var req protocol.ChunkRequest
 		if err := json.Unmarshal(payload, &req); err != nil {
-			_ = WriteChunkError(conn, fmt.Sprintf("malformed request: %v", err))
+			if writeErr := WriteChunkError(writer, fmt.Sprintf("malformed request: %v", err)); writeErr != nil {
+				return writeErr
+			}
+			if flushErr := writer.Flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 
@@ -134,7 +149,12 @@ func ServePeer(ctx context.Context, conn io.ReadWriteCloser, m *Manager) error {
 			} else {
 				errMsg = fmt.Sprintf("failed to read chunk: %v", err)
 			}
-			_ = WriteChunkError(conn, errMsg)
+			if writeErr := WriteChunkError(writer, errMsg); writeErr != nil {
+				return writeErr
+			}
+			if flushErr := writer.Flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 
@@ -152,8 +172,11 @@ func ServePeer(ctx context.Context, conn io.ReadWriteCloser, m *Manager) error {
 			SenderID: selfID,
 		}
 
-		if err := WriteChunkData(conn, resp); err != nil {
+		if err := WriteChunkData(writer, resp); err != nil {
 			return fmt.Errorf("chunker wire: send chunk data: %w", err)
+		}
+		if err := writer.Flush(); err != nil {
+			return fmt.Errorf("chunker wire: flush chunk data: %w", err)
 		}
 	}
 }
