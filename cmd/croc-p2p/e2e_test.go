@@ -289,3 +289,81 @@ func TestE2ECoordinatorFailover(t *testing.T) {
 		t.Fatalf("B coordinator = %+v, %v; want B", coord, ok)
 	}
 }
+
+// Scenario 4 (Late-Joiner Sync): A shares a file and B downloads it before C
+// ever joins the room. Once C joins, existing holders automatically sync
+// FILE_ANNOUNCE and BITFIELD_UPDATE so C sees the file, sees both A and B as
+// holders, and downloads it with 100% matching SHA-256.
+func TestE2ELateJoinerSyncAndDownload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	net := room.NewLocalNetwork()
+	addrs := p2p.NewAddrRegistry()
+	const roomID = "e2e-late-joiner"
+
+	a := newE2ENode(t, net, addrs, time.Hour, time.Hour)
+	if _, err := a.Create(ctx, roomID, "secret123"); err != nil {
+		t.Fatalf("A Create: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	b := newE2ENode(t, net, addrs, time.Hour, time.Hour)
+	if _, _, err := b.Join(ctx, roomID, "secret123"); err != nil {
+		t.Fatalf("B Join: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	waitFor(t, 5*time.Second, "A and B to see each other", func() bool {
+		return len(a.Peers()) == 2 && len(b.Peers()) == 2
+	})
+
+	path, original := writeRandomFile(t, (2<<20)+54321)
+	meta, err := a.Share(ctx, path)
+	if err != nil {
+		t.Fatalf("A Share: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, "B to receive FILE_ANNOUNCE", func() bool {
+		_, ok := bFile(b, meta.ID)
+		return ok
+	})
+
+	outB := filepath.Join(t.TempDir(), "b-late.bin")
+	if _, err := b.Download(ctx, meta.Name, outB); err != nil {
+		t.Fatalf("B Download: %v", err)
+	}
+	if got := fileSHA256(t, outB); got != meta.SHA256 {
+		t.Fatalf("B output sha256 = %s; want %s", got, meta.SHA256)
+	}
+
+	// Now C joins the room AFTER Share and B's download have already completed.
+	c := newE2ENode(t, net, addrs, time.Hour, time.Hour)
+	if _, _, err := c.Join(ctx, roomID, "secret123"); err != nil {
+		t.Fatalf("C Join: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	waitFor(t, 5*time.Second, "late joiner C to see announced file", func() bool {
+		_, ok := bFile(c, meta.ID)
+		return ok
+	})
+	waitFor(t, 5*time.Second, "late joiner C to receive bitfields from both A and B", func() bool {
+		return hasHolder(c, meta.ID, a.SelfID()) && hasHolder(c, meta.ID, b.SelfID())
+	})
+
+	outC := filepath.Join(t.TempDir(), "c-late.bin")
+	if _, err := c.Download(ctx, meta.Name, outC); err != nil {
+		t.Fatalf("C Download: %v", err)
+	}
+	if got := fileSHA256(t, outC); got != meta.SHA256 {
+		t.Fatalf("C output sha256 = %s; want %s", got, meta.SHA256)
+	}
+	data, err := os.ReadFile(outC)
+	if err != nil {
+		t.Fatalf("read C output: %v", err)
+	}
+	if !bytes.Equal(data, original) {
+		t.Fatal("late joiner C output differs from original")
+	}
+}

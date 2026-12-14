@@ -366,6 +366,17 @@ func (m *Manager) IsComplete(fileID string) bool {
 	return state.bits.Count() >= uint(state.meta.NumChunks)
 }
 
+// HasAnyChunk reports whether at least one chunk of fileID is owned locally.
+func (m *Manager) HasAnyChunk(fileID string) bool {
+	state, err := m.state(fileID)
+	if err != nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.bits.Any()
+}
+
 // AssembleFile copies the completed file to outputPath, verifying the
 // whole-file SHA-256 on the way. The output appears atomically (written to
 // outputPath+".tmp" then renamed) and the backing file is kept, so this peer can
