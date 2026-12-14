@@ -1,6 +1,7 @@
 package room
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/security"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 	"github.com/schollz/croc/v10/src/comm"
 )
@@ -526,5 +528,105 @@ func TestManagerEndToEndWithRelaySignaler(t *testing.T) {
 
 	if _, err := coord.Heartbeat(ctx, p2Self.ID); err != nil {
 		t.Fatalf("coord Heartbeat(peer2): %v", err)
+	}
+}
+
+// TestRelaySignalerPAKEStreamSkipsKeepaliveFrames reproduces the
+// "invalid PAKE frame size 16843009" (0x01010101) regression: the croc relay
+// injects 1-byte {0x01} keepalive frames into every room, including the
+// "<roomID>#pake" byte-stream room. Four consecutive keepalives read as a
+// 4-byte big-endian length prefix 0x01010101 = 16843009 and abort the PAKE
+// handshake. This test injects keepalives before and continuously during
+// OpenStream/AcceptStream and asserts the PAKE handshake still succeeds and
+// both ends derive the same room key.
+func TestRelaySignalerPAKEStreamSkipsKeepaliveFrames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	relay := newFakeRelayServer()
+	initiator := NewRelaySignaler("fake:9009", relay)
+	responder := NewRelaySignaler("fake:9009", relay)
+	t.Cleanup(func() {
+		_ = initiator.Close()
+		_ = responder.Close()
+	})
+
+	const (
+		roomID = "room-pake"
+		secret = "shared-secret"
+	)
+	pakeRoom := pakeStreamRoomID(roomID)
+
+	type handshakeResult struct {
+		key []byte
+		err error
+	}
+
+	responderResult := make(chan handshakeResult, 1)
+	go func() {
+		stream, err := responder.AcceptStream(ctx, roomID)
+		if err != nil {
+			responderResult <- handshakeResult{err: err}
+			return
+		}
+		sec := security.NewPAKESecurityProvider()
+		key, err := sec.Handshake(ctx, stream, secret, roomID, protocol.HandshakeResponder)
+		_ = stream.Close()
+		responderResult <- handshakeResult{key: key, err: err}
+	}()
+
+	initiatorStream, err := initiator.OpenStream(ctx, roomID)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+
+	// Inject four consecutive {0x01} keepalives BEFORE the PAKE offer is written
+	// so the responder's prime() must skip them before seeing the real frame.
+	for i := 0; i < 4; i++ {
+		relay.InjectRawFrame(pakeRoom, []byte{relayKeepaliveByte})
+	}
+
+	// Keep injecting keepalives in the middle of the handshake as the real relay
+	// does every few seconds. Bounded by stopInject so the inbox never fills.
+	stopInject := make(chan struct{})
+	var injectWG sync.WaitGroup
+	injectWG.Add(1)
+	go func() {
+		defer injectWG.Done()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopInject:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				relay.InjectRawFrame(pakeRoom, []byte{relayKeepaliveByte})
+			}
+		}
+	}()
+
+	initSec := security.NewPAKESecurityProvider()
+	initKey, initErr := initSec.Handshake(ctx, initiatorStream, secret, roomID, protocol.HandshakeInitiator)
+	_ = initiatorStream.Close()
+
+	close(stopInject)
+	injectWG.Wait()
+
+	if initErr != nil {
+		t.Fatalf("initiator PAKE handshake failed: %v", initErr)
+	}
+
+	select {
+	case res := <-responderResult:
+		if res.err != nil {
+			t.Fatalf("responder PAKE handshake failed: %v", res.err)
+		}
+		if len(res.key) == 0 || !bytes.Equal(res.key, initKey) {
+			t.Fatalf("PAKE-derived room keys differ: responder=%x initiator=%x", res.key, initKey)
+		}
+	case <-ctx.Done():
+		t.Fatal("responder did not finish the PAKE handshake")
 	}
 }

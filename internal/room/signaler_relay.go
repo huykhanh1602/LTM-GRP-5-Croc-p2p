@@ -61,11 +61,27 @@ func NewCommFrameConn(c *comm.Comm) FrameConn {
 }
 
 func (c *commFrameConn) Send(payload []byte) error {
+	// croc's relay keepalive is outbound-only and never sent by us; the
+	// FrameConn layer only forwards real PAKE/control payloads.
 	return c.c.Send(payload)
 }
 
+// Receive returns the next non-keepalive relay message. The croc relay
+// periodically injects a 1-byte {0x01} keepalive frame into every room; those
+// carry no payload and must never be surfaced to the control decoder or the
+// PAKE byte stream (four of them in a row read as the bogus length 0x01010101
+// = 16843009 -> "invalid PAKE frame size"). The loop discards them silently.
 func (c *commFrameConn) Receive() ([]byte, error) {
-	return c.c.Receive()
+	for {
+		payload, err := c.c.Receive()
+		if err != nil {
+			return nil, err
+		}
+		if isKeepaliveFrame(payload) {
+			continue
+		}
+		return payload, nil
+	}
 }
 
 func (c *commFrameConn) Close() error {
@@ -893,7 +909,10 @@ func (s *frameStream) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if len(msg) == 0 {
+		// Defensively drop relay keepalive frames even if the underlying
+		// FrameConn did not filter them, so a 1-byte {0x01} can never become
+		// part of the PAKE byte stream / its length prefix.
+		if len(msg) == 0 || isKeepaliveFrame(msg) {
 			continue
 		}
 		s.buf = append(s.buf, msg...)
@@ -913,7 +932,7 @@ func (s *frameStream) prime() error {
 		if err != nil {
 			return err
 		}
-		if len(msg) > 0 {
+		if len(msg) > 0 && !isKeepaliveFrame(msg) {
 			s.buf = append(s.buf, msg...)
 		}
 	}
