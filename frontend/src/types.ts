@@ -78,6 +78,7 @@ export interface GlobalStats {
 
 export interface Snapshot {
     seq: number;
+    roomID?: string;
     phase: string;
     files: FileRow[];
     peers: PeerRow[];
@@ -86,6 +87,7 @@ export interface Snapshot {
 
 export interface ChunkMapEvent {
     seq: number;
+    roomID?: string;
     fileID: string;
     total: number;
     chunkSize: number;

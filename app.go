@@ -105,6 +105,7 @@ type GlobalStats struct {
 // Snapshot is the payload of the `swarm:progress` event.
 type Snapshot struct {
 	Seq    uint64      `json:"seq"`
+	RoomID string      `json:"roomID"`
 	Phase  string      `json:"phase"`
 	Files  []FileRow   `json:"files"`
 	Peers  []PeerRow   `json:"peers"`
@@ -115,6 +116,7 @@ type Snapshot struct {
 // bitset.MarshalBinary encodings, so Wails sends them base64-encoded.
 type ChunkMapEvent struct {
 	Seq       uint64         `json:"seq"`
+	RoomID    string         `json:"roomID"`
 	FileID    string         `json:"fileID"`
 	Total     uint32         `json:"total"`
 	ChunkSize int            `json:"chunkSize"`
@@ -136,25 +138,38 @@ type transferJob struct {
 	err      string
 }
 
+// roomSession holds per-room runtime state so multiple rooms can seed and
+// download concurrently in the background without interfering with each other.
+type roomSession struct {
+	roomID      string
+	code        string
+	node        *p2p.Node
+	state       RoomState
+	jobs        map[string]*transferJob
+	rates       *rateMeter
+	knownPeers  map[string]string // peerID -> status
+	knownFiles  map[string]bool
+	lastSession RoomState
+}
+
 // App is the Wails-bound application object.
 type App struct {
-	mu    sync.RWMutex
-	ctx   context.Context
-	node  *p2p.Node
-	code  string
-	room  RoomState
-	jobs  map[string]*transferJob
-	rates *rateMeter
+	mu           sync.RWMutex
+	ctx          context.Context
+	nodes        map[string]*p2p.Node
+	sessions     map[string]*roomSession
+	roomOrder    []string
+	activeRoomID string
+
+	// nodeFactory and emitFn override p2p.NewNode and runtime.EventsEmit in tests.
+	nodeFactory func(relayAddr string) *p2p.Node
+	emitFn      func(name string, payload any)
 
 	watchFileID string
 	seq         uint64
-	lastSession RoomState
+	lastRooms   []RoomState
 
 	stopTicker context.CancelFunc
-
-	// Diffing state for peer/file events.
-	knownPeers map[string]string // peerID -> status
-	knownFiles map[string]bool
 }
 
 // NewApp returns an App ready to be bound to Wails.
@@ -164,10 +179,8 @@ func NewApp() *App {
 	}
 	logging.Infof("desktop: croc-p2p desktop app starting (relay=%s)", relayAddr())
 	return &App{
-		jobs:       make(map[string]*transferJob),
-		rates:      newRateMeter(),
-		knownPeers: make(map[string]string),
-		knownFiles: make(map[string]bool),
+		nodes:    make(map[string]*p2p.Node),
+		sessions: make(map[string]*roomSession),
 	}
 }
 
@@ -189,24 +202,45 @@ func (a *App) OnStartup(ctx context.Context) {
 	a.emit("relay:status", RelayInfo{Addr: relayAddr(), Online: true, RTTMs: 0})
 }
 
-// OnShutdown tears down the node and stops the tickers.
+// OnShutdown tears down every joined room node and stops the tickers.
 func (a *App) OnShutdown(_ context.Context) {
 	logging.Infof("desktop: app shutdown")
 	a.mu.Lock()
 	if a.stopTicker != nil {
 		a.stopTicker()
 	}
-	node := a.node
-	a.node = nil
+	toClose := make([]*p2p.Node, 0, len(a.nodes))
+	cancels := make([]context.CancelFunc, 0)
+	for _, sess := range a.sessions {
+		for _, job := range sess.jobs {
+			if job.cancel != nil {
+				cancels = append(cancels, job.cancel)
+			}
+		}
+	}
+	for id, node := range a.nodes {
+		if node != nil {
+			toClose = append(toClose, node)
+		}
+		delete(a.nodes, id)
+	}
+	a.sessions = make(map[string]*roomSession)
+	a.roomOrder = nil
+	a.activeRoomID = ""
+	a.watchFileID = ""
 	a.mu.Unlock()
-	if node != nil {
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, node := range toClose {
 		_ = node.Close()
 	}
 	_ = logging.Close()
 }
 
 // ---------------------------------------------------------------------------
-// Bindings: room lifecycle
+// Bindings: room lifecycle (multi-room)
 // ---------------------------------------------------------------------------
 
 // GenerateRoomCode returns a fresh shareable PAKE room code.
@@ -214,8 +248,8 @@ func (a *App) GenerateRoomCode() (string, error) {
 	return newRoomCode()
 }
 
-// CreateRoom creates a room and becomes its first coordinator. An empty code
-// makes the backend generate one.
+// CreateRoom creates a new room and becomes its first coordinator without
+// closing any already-active rooms. An empty code makes the backend generate one.
 func (a *App) CreateRoom(code string) (RoomState, error) {
 	code = normalizeCode(code)
 	if code == "" {
@@ -228,7 +262,8 @@ func (a *App) CreateRoom(code string) (RoomState, error) {
 	return a.startSession(code, true)
 }
 
-// JoinRoom joins an existing room through the PAKE handshake.
+// JoinRoom joins an existing room through the PAKE handshake without closing
+// any already-active rooms.
 func (a *App) JoinRoom(code, secret string) (RoomState, error) {
 	code = normalizeCode(code)
 	if code == "" {
@@ -242,40 +277,43 @@ func (a *App) JoinRoom(code, secret string) (RoomState, error) {
 }
 
 func (a *App) startSession(code string, create bool) (RoomState, error) {
-	if a.ctx == nil {
+	a.mu.RLock()
+	ctx := a.ctx
+	factory := a.nodeFactory
+	a.mu.RUnlock()
+	if ctx == nil {
 		return RoomState{}, errors.New("ứng dụng chưa sẵn sàng")
 	}
-	a.mu.Lock()
-	old := a.node
-	a.node = nil
-	a.mu.Unlock()
-	if old != nil {
-		_ = old.Leave(context.Background())
-		_ = old.Close()
+
+	roomID := "croc-" + strings.ToLower(code)
+
+	// If already in this room, simply switch focus to it instead of duplicating.
+	a.mu.RLock()
+	_, exists := a.nodes[roomID]
+	a.mu.RUnlock()
+	if exists {
+		return a.SwitchRoom(roomID)
 	}
 
-	node := p2p.NewNode(p2p.Config{RelayAddr: relayAddr()})
-	roomID := "croc-" + strings.ToLower(code)
+	var node *p2p.Node
+	if factory != nil {
+		node = factory(relayAddr())
+	} else {
+		node = p2p.NewNode(p2p.Config{RelayAddr: relayAddr()})
+	}
 	secret := code
 
 	var err error
 	if create {
-		_, err = node.Create(a.ctx, roomID, secret)
+		_, err = node.Create(ctx, roomID, secret)
 	} else {
-		_, _, err = node.Join(a.ctx, roomID, secret)
+		_, _, err = node.Join(ctx, roomID, secret)
 	}
 	if err != nil {
 		_ = node.Close()
 		return RoomState{}, fmt.Errorf("không thể %s phòng: %w", map[bool]string{true: "tạo", false: "vào"}[create], err)
 	}
 
-	a.mu.Lock()
-	a.node = node
-	a.code = code
-	a.jobs = make(map[string]*transferJob)
-	a.knownPeers = make(map[string]string)
-	a.knownFiles = make(map[string]bool)
-	a.rates = newRateMeter()
 	state := RoomState{
 		RoomID:      node.RoomID(),
 		Code:        code,
@@ -288,39 +326,177 @@ func (a *App) startSession(code string, create bool) (RoomState, error) {
 	if coord, ok := node.Coordinator(); ok {
 		state.CoordinatorID = coord.ID
 	}
-	a.room = state
+
+	sess := &roomSession{
+		roomID:      state.RoomID,
+		code:        code,
+		node:        node,
+		state:       state,
+		jobs:        make(map[string]*transferJob),
+		rates:       newRateMeter(),
+		knownPeers:  make(map[string]string),
+		knownFiles:  make(map[string]bool),
+		lastSession: state,
+	}
+
+	a.mu.Lock()
+	if a.nodes == nil {
+		a.nodes = make(map[string]*p2p.Node)
+	}
+	if a.sessions == nil {
+		a.sessions = make(map[string]*roomSession)
+	}
+	if _, already := a.nodes[state.RoomID]; !already {
+		a.roomOrder = append(a.roomOrder, state.RoomID)
+	}
+	a.nodes[state.RoomID] = node
+	a.sessions[state.RoomID] = sess
+	a.activeRoomID = state.RoomID
+	a.watchFileID = ""
+	rooms := a.listRoomsLocked()
+	a.lastRooms = rooms
 	a.mu.Unlock()
 
+	a.emit("rooms:list", rooms)
 	a.emit("session:state", state)
+	a.emit("swarm:progress", a.buildSnapshot())
 	return state, nil
 }
 
-// LeaveRoom leaves the room and closes the node.
-func (a *App) LeaveRoom() error {
+// ListRooms returns the ordered list of all rooms this user has joined.
+func (a *App) ListRooms() []RoomState {
 	a.mu.Lock()
-	node := a.node
-	a.node = nil
-	a.mu.Unlock()
-	if node == nil {
-		return nil
-	}
-	err := node.Leave(context.Background())
-	_ = node.Close()
-	a.emit("session:state", RoomState{Phase: "empty"})
-	if err != nil {
-		return err
-	}
-	return nil
+	defer a.mu.Unlock()
+	return a.listRoomsLocked()
 }
 
-// RoomStateNow returns the current session state (used when the UI mounts).
+func (a *App) listRoomsLocked() []RoomState {
+	out := make([]RoomState, 0, len(a.roomOrder))
+	for _, id := range a.roomOrder {
+		sess, ok := a.sessions[id]
+		if !ok || sess.node == nil {
+			continue
+		}
+		state := sess.state
+		state.Role = roleOf(sess.node.IsCoordinator())
+		state.PeersOnline = len(sess.node.Peers())
+		if coord, ok := sess.node.Coordinator(); ok {
+			state.CoordinatorID = coord.ID
+		}
+		sess.state = state
+		out = append(out, state)
+	}
+	return out
+}
+
+// SwitchRoom changes the active room displayed by the UI while keeping all
+// other joined rooms running in the background.
+func (a *App) SwitchRoom(roomID string) (RoomState, error) {
+	a.mu.Lock()
+	sess, ok := a.sessions[roomID]
+	if !ok || sess.node == nil {
+		a.mu.Unlock()
+		return RoomState{}, fmt.Errorf("không tìm thấy phòng %q", roomID)
+	}
+	a.activeRoomID = roomID
+	a.watchFileID = ""
+	state := sess.state
+	state.Role = roleOf(sess.node.IsCoordinator())
+	state.PeersOnline = len(sess.node.Peers())
+	if coord, hasCoord := sess.node.Coordinator(); hasCoord {
+		state.CoordinatorID = coord.ID
+	}
+	sess.state = state
+	sess.lastSession = state
+	rooms := a.listRoomsLocked()
+	a.lastRooms = rooms
+	a.mu.Unlock()
+
+	a.emit("rooms:list", rooms)
+	a.emit("session:state", state)
+	a.emit("swarm:progress", a.buildSnapshot())
+	return state, nil
+}
+
+// LeaveRoom leaves and closes the node for roomID (or the currently active room
+// if roomID is empty), then automatically switches activeRoomID to another
+// remaining room if one exists.
+func (a *App) LeaveRoom(roomID string) error {
+	a.mu.Lock()
+	if roomID == "" {
+		roomID = a.activeRoomID
+	}
+	sess, ok := a.sessions[roomID]
+	if !ok {
+		a.mu.Unlock()
+		return nil
+	}
+	node := sess.node
+	cancels := make([]context.CancelFunc, 0, len(sess.jobs))
+	for _, job := range sess.jobs {
+		if job.cancel != nil {
+			cancels = append(cancels, job.cancel)
+		}
+	}
+	delete(a.nodes, roomID)
+	delete(a.sessions, roomID)
+	nextOrder := make([]string, 0, len(a.roomOrder))
+	for _, id := range a.roomOrder {
+		if id != roomID {
+			nextOrder = append(nextOrder, id)
+		}
+	}
+	a.roomOrder = nextOrder
+
+	nextState := RoomState{Phase: "empty"}
+	if a.activeRoomID == roomID {
+		a.watchFileID = ""
+		if len(a.roomOrder) > 0 {
+			a.activeRoomID = a.roomOrder[0]
+			if nextSess := a.sessions[a.activeRoomID]; nextSess != nil {
+				nextState = nextSess.state
+			}
+		} else {
+			a.activeRoomID = ""
+		}
+	} else if activeSess := a.sessions[a.activeRoomID]; activeSess != nil {
+		nextState = activeSess.state
+	}
+	rooms := a.listRoomsLocked()
+	a.lastRooms = rooms
+	a.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	var err error
+	if node != nil {
+		err = node.Leave(context.Background())
+		_ = node.Close()
+	}
+
+	a.emit("rooms:list", rooms)
+	a.emit("session:state", nextState)
+	a.emit("swarm:progress", a.buildSnapshot())
+	return err
+}
+
+// RoomStateNow returns the active room's session state (used when the UI mounts).
 func (a *App) RoomStateNow() RoomState {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.node == nil {
+	sess := a.sessions[a.activeRoomID]
+	if sess == nil || sess.node == nil {
 		return RoomState{Phase: "empty"}
 	}
-	return a.room
+	state := sess.state
+	state.Role = roleOf(sess.node.IsCoordinator())
+	state.PeersOnline = len(sess.node.Peers())
+	if coord, ok := sess.node.Coordinator(); ok {
+		state.CoordinatorID = coord.ID
+	}
+	return state
 }
 
 // ---------------------------------------------------------------------------
@@ -351,50 +527,84 @@ func (a *App) PickSaveDir() (string, error) {
 	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "Chọn thư mục lưu"})
 }
 
-// ShareFiles hashes, announces and seeds every path.
+// ShareFile hashes, announces and seeds path in roomID (or the active room when
+// roomID is empty).
+func (a *App) ShareFile(roomID, path string) (protocol.FileMeta, error) {
+	sess := a.sessionFor(roomID)
+	if sess == nil || sess.node == nil {
+		return protocol.FileMeta{}, errors.New("chưa tham gia phòng")
+	}
+	meta, err := sess.node.Share(a.ctx, path)
+	if err != nil {
+		return protocol.FileMeta{}, fmt.Errorf("chia sẻ %s: %w", filepath.Base(path), err)
+	}
+	a.mu.Lock()
+	sess.knownFiles[meta.ID] = true
+	isActive := a.activeRoomID == sess.roomID
+	a.mu.Unlock()
+	if isActive {
+		a.emit("file:announce", meta)
+	}
+	return meta, nil
+}
+
+// ShareFiles hashes, announces and seeds every path in the active room.
 func (a *App) ShareFiles(paths []string) ([]protocol.FileMeta, error) {
-	node := a.currentNode()
-	if node == nil {
+	sess := a.activeSession()
+	if sess == nil || sess.node == nil {
 		return nil, errors.New("chưa tham gia phòng")
 	}
 	metas := make([]protocol.FileMeta, 0, len(paths))
 	for _, path := range paths {
-		meta, err := node.Share(a.ctx, path)
+		meta, err := a.ShareFile(sess.roomID, path)
 		if err != nil {
-			return metas, fmt.Errorf("chia sẻ %s: %w", filepath.Base(path), err)
+			return metas, err
 		}
 		metas = append(metas, meta)
-		a.emit("file:announce", meta)
 	}
 	return metas, nil
 }
 
-// ListFiles returns the announced files.
-func (a *App) ListFiles() []protocol.FileMeta {
-	if node := a.currentNode(); node != nil {
-		return node.Files()
+// GetFiles returns the announced files for roomID (or the active room when
+// roomID is empty).
+func (a *App) GetFiles(roomID string) []protocol.FileMeta {
+	if sess := a.sessionFor(roomID); sess != nil && sess.node != nil {
+		return sess.node.Files()
 	}
 	return nil
 }
 
-// ListPeers returns the room roster.
-func (a *App) ListPeers() []protocol.PeerInfo {
-	if node := a.currentNode(); node != nil {
-		return node.Peers()
+// ListFiles returns the announced files in the active room.
+func (a *App) ListFiles() []protocol.FileMeta {
+	return a.GetFiles("")
+}
+
+// GetPeers returns the member roster for roomID (or the active room when roomID
+// is empty).
+func (a *App) GetPeers(roomID string) []protocol.PeerInfo {
+	if sess := a.sessionFor(roomID); sess != nil && sess.node != nil {
+		return sess.node.Peers()
 	}
 	return nil
+}
+
+// ListPeers returns the active room's roster.
+func (a *App) ListPeers() []protocol.PeerInfo {
+	return a.GetPeers("")
 }
 
 // ---------------------------------------------------------------------------
 // Bindings: transfers
 // ---------------------------------------------------------------------------
 
-// StartDownload starts (or resumes) a swarm download into saveDir.
-func (a *App) StartDownload(fileID, saveDir string) (string, error) {
-	node := a.currentNode()
-	if node == nil {
+// DownloadFile starts (or resumes) a swarm download in roomID (or the active
+// room when roomID is empty) into saveDir.
+func (a *App) DownloadFile(roomID, fileID, saveDir string) (string, error) {
+	sess := a.sessionFor(roomID)
+	if sess == nil || sess.node == nil {
 		return "", errors.New("chưa tham gia phòng")
 	}
+	node := sess.node
 	meta, ok := findFile(node.Files(), fileID)
 	if !ok {
 		return "", fmt.Errorf("không tìm thấy tệp %q", fileID)
@@ -404,28 +614,44 @@ func (a *App) StartDownload(fileID, saveDir string) (string, error) {
 	}
 	outPath := filepath.Join(saveDir, meta.Name)
 
-	ctx, cancel := context.WithCancel(a.ctx)
+	a.mu.RLock()
+	parentCtx := a.ctx
+	a.mu.RUnlock()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
 	job := &transferJob{fileID: meta.ID, savePath: outPath, cancel: cancel, state: "downloading"}
 
 	a.mu.Lock()
-	if old, exists := a.jobs[meta.ID]; exists && old.cancel != nil {
+	if old, exists := sess.jobs[meta.ID]; exists && old.cancel != nil {
 		old.cancel()
 	}
-	a.jobs[meta.ID] = job
+	sess.jobs[meta.ID] = job
 	a.mu.Unlock()
 
 	go func() {
 		_, err := node.Download(ctx, meta.ID, outPath)
-		a.finishJob(meta, job, err)
+		a.finishJob(sess, meta, job, err)
 	}()
 	return meta.ID, nil
 }
 
-// PauseDownload cancels the running job but keeps the chunk bitfield, so a
-// later StartDownload only fetches the missing chunks.
+// StartDownload starts (or resumes) a swarm download in the active room into saveDir.
+func (a *App) StartDownload(fileID, saveDir string) (string, error) {
+	return a.DownloadFile("", fileID, saveDir)
+}
+
+// PauseDownload cancels the running job in the active room but keeps the chunk
+// bitfield, so a later StartDownload only fetches the missing chunks.
 func (a *App) PauseDownload(fileID string) error {
 	a.mu.Lock()
-	job, ok := a.jobs[fileID]
+	sess := a.sessions[a.activeRoomID]
+	if sess == nil {
+		a.mu.Unlock()
+		return errors.New("chưa tham gia phòng")
+	}
+	job, ok := sess.jobs[fileID]
 	if ok && job.state == "downloading" {
 		job.state = "paused"
 		job.cancel()
@@ -437,34 +663,44 @@ func (a *App) PauseDownload(fileID string) error {
 	return nil
 }
 
-// CancelDownload cancels the job and deletes the partial file.
+// CancelDownload cancels the job in the active room and deletes the partial file.
 func (a *App) CancelDownload(fileID string) error {
 	a.mu.Lock()
-	job, ok := a.jobs[fileID]
-	delete(a.jobs, fileID)
+	sess := a.sessions[a.activeRoomID]
+	var (
+		job  *transferJob
+		ok   bool
+		node *p2p.Node
+	)
+	if sess != nil {
+		job, ok = sess.jobs[fileID]
+		delete(sess.jobs, fileID)
+		node = sess.node
+	}
 	a.mu.Unlock()
 	if ok && job.cancel != nil {
 		job.cancel()
 	}
-	if node := a.currentNode(); node != nil {
+	if node != nil {
 		_ = node.Forget(fileID)
 	}
 	return nil
 }
 
-// RemoveTransfer drops a finished transfer from the list.
+// RemoveTransfer drops a finished transfer from the active room's list.
 func (a *App) RemoveTransfer(fileID string) error {
 	_ = a.CancelDownload(fileID)
 	return nil
 }
 
-func (a *App) finishJob(meta protocol.FileMeta, job *transferJob, err error) {
+func (a *App) finishJob(sess *roomSession, meta protocol.FileMeta, job *transferJob, err error) {
 	a.mu.Lock()
-	current, ok := a.jobs[meta.ID]
+	current, ok := sess.jobs[meta.ID]
 	if !ok || current != job {
 		a.mu.Unlock()
 		return // superseded or cancelled
 	}
+	roomID := sess.roomID
 	switch {
 	case job.state == "paused":
 		a.mu.Unlock()
@@ -472,16 +708,16 @@ func (a *App) finishJob(meta protocol.FileMeta, job *transferJob, err error) {
 	case err == nil:
 		job.state = "completed"
 		a.mu.Unlock()
-		a.emit("transfer:done", map[string]any{"fileID": meta.ID, "path": job.savePath, "sha256": meta.SHA256})
+		a.emit("transfer:done", map[string]any{"roomID": roomID, "fileID": meta.ID, "path": job.savePath, "sha256": meta.SHA256})
 	case errors.Is(err, context.Canceled):
-		delete(a.jobs, meta.ID)
+		delete(sess.jobs, meta.ID)
 		a.mu.Unlock()
-		a.emit("transfer:cancelled", map[string]any{"fileID": meta.ID})
+		a.emit("transfer:cancelled", map[string]any{"roomID": roomID, "fileID": meta.ID})
 	default:
 		job.state = "error"
 		job.err = err.Error()
 		a.mu.Unlock()
-		a.emit("transfer:error", map[string]any{"fileID": meta.ID, "message": job.err})
+		a.emit("transfer:error", map[string]any{"roomID": roomID, "fileID": meta.ID, "message": job.err})
 	}
 }
 
@@ -544,7 +780,7 @@ func (a *App) progressLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if a.currentNode() == nil {
+			if a.activeSession() == nil {
 				continue
 			}
 			a.emit("swarm:progress", a.buildSnapshot())
@@ -563,7 +799,7 @@ func (a *App) chunkMapLoop(ctx context.Context) {
 			a.mu.RLock()
 			watching := a.watchFileID
 			a.mu.RUnlock()
-			if watching == "" || a.currentNode() == nil {
+			if watching == "" || a.activeSession() == nil {
 				continue
 			}
 			a.emitChunkMap()
@@ -572,10 +808,11 @@ func (a *App) chunkMapLoop(ctx context.Context) {
 }
 
 func (a *App) emitChunkMap() {
-	node := a.currentNode()
-	if node == nil {
+	sess := a.activeSession()
+	if sess == nil || sess.node == nil {
 		return
 	}
+	node := sess.node
 	a.mu.Lock()
 	fileID := a.watchFileID
 	a.seq++
@@ -585,7 +822,7 @@ func (a *App) emitChunkMap() {
 		return
 	}
 
-	event := ChunkMapEvent{Seq: seq, FileID: fileID}
+	event := ChunkMapEvent{Seq: seq, RoomID: sess.roomID, FileID: fileID}
 	if cm, err := node.ChunkMap(fileID); err == nil {
 		event.Total = cm.Total
 		event.ChunkSize = cm.ChunkSize
@@ -607,14 +844,16 @@ func (a *App) emitChunkMap() {
 
 func (a *App) buildSnapshot() Snapshot {
 	snap := Snapshot{}
-	node := a.currentNode()
-	if node == nil {
+	sess := a.activeSession()
+	if sess == nil || sess.node == nil {
 		return snap
 	}
+	node := sess.node
 
 	a.mu.Lock()
 	a.seq++
 	snap.Seq = a.seq
+	snap.RoomID = sess.roomID
 	a.mu.Unlock()
 
 	metas := node.Files()
@@ -627,42 +866,59 @@ func (a *App) buildSnapshot() Snapshot {
 
 	now := time.Now()
 	a.mu.Lock()
-	jobs := make(map[string]*transferJob, len(a.jobs))
-	for id, job := range a.jobs {
-		jobs[id] = job
+	jobs := make(map[string]*transferJob, len(sess.jobs))
+	for id, job := range sess.jobs {
+		cp := *job
+		jobs[id] = &cp
 	}
-	downRates, upRates := a.rates.update(now, node, metas)
+	rawDown, rawUp := sess.rates.update(now, node, metas)
+	downRates := make(map[string]float64, len(rawDown))
+	for k, v := range rawDown {
+		downRates[k] = v
+	}
+	upRates := make(map[string]float64, len(rawUp))
+	for k, v := range rawUp {
+		upRates[k] = v
+	}
+	peerDownRates := make(map[string]float64, len(sess.rates.peerDownMap))
+	for k, v := range sess.rates.peerDownMap {
+		peerDownRates[k] = v
+	}
+	peerUpRates := make(map[string]float64, len(sess.rates.peerUpMap))
+	for k, v := range sess.rates.peerUpMap {
+		peerUpRates[k] = v
+	}
 	eventPeers := make(map[string]string, len(peers))
 	for _, peer := range peers {
 		eventPeers[peer.ID] = string(peer.Status)
 	}
 	newFiles := make([]protocol.FileMeta, 0, len(metas))
 	for _, meta := range metas {
-		if !a.knownFiles[meta.ID] {
-			a.knownFiles[meta.ID] = true
+		if !sess.knownFiles[meta.ID] {
+			sess.knownFiles[meta.ID] = true
 			newFiles = append(newFiles, meta)
 		}
 	}
 	gonePeers := make([]string, 0)
-	for id := range a.knownPeers {
+	for id := range sess.knownPeers {
 		if _, ok := eventPeers[id]; !ok {
 			gonePeers = append(gonePeers, id)
 		}
 	}
 	newPeers := make([]protocol.PeerInfo, 0)
 	for _, peer := range peers {
-		if _, ok := a.knownPeers[peer.ID]; !ok {
+		if _, ok := sess.knownPeers[peer.ID]; !ok {
 			newPeers = append(newPeers, peer)
 		}
 	}
-	a.knownPeers = eventPeers
+	sess.knownPeers = eventPeers
 	a.mu.Unlock()
 
 	for _, peer := range newPeers {
-		a.emit("peer:event", map[string]any{"type": "joined", "peer": peer})
+		a.emit("peer:event", map[string]any{"roomID": sess.roomID, "type": "joined", "peer": peer})
 	}
 	for _, id := range gonePeers {
-		a.emit("peer:event", map[string]any{"type": "left", "peer": protocol.PeerInfo{ID: id}})
+		a.emit("peer:event", map[string]any{"roomID": sess.roomID, "type": "left", "peer": protocol.PeerInfo{ID: id}})
 	}
 	for _, meta := range newFiles {
 		a.emit("file:announce", meta)
@@ -722,7 +978,7 @@ func (a *App) buildSnapshot() Snapshot {
 				if owned >= row.TotalChunks && row.TotalChunks > 0 {
 					row.Seeds++
 				}
-				peerRows = append(peerRows, a.peerRow(meta, peerID, owned, selfPeers))
+				peerRows = append(peerRows, buildPeerRow(meta, peerID, owned, selfPeers, peerDownRates, peerUpRates))
 			}
 		}
 		// Self row keeps the table honest about our own contribution.
@@ -769,24 +1025,34 @@ func (a *App) buildSnapshot() Snapshot {
 	snap.Phase = phase
 
 	a.mu.Lock()
-	a.room.Phase = phase
-	a.room.PeersOnline = len(peers)
+	sess.state.Phase = phase
+	sess.state.Role = roleOf(node.IsCoordinator())
+	sess.state.PeersOnline = len(peers)
 	if coord, ok := node.Coordinator(); ok {
-		a.room.CoordinatorID = coord.ID
+		sess.state.CoordinatorID = coord.ID
 	}
-	session := a.room
-	changed := session != a.lastSession
-	a.lastSession = session
+	session := sess.state
+	changed := session != sess.lastSession
+	sess.lastSession = session
+	rooms := a.listRoomsLocked()
+	roomsChanged := !roomsEqual(rooms, a.lastRooms)
+	if roomsChanged {
+		a.lastRooms = rooms
+	}
 	a.mu.Unlock()
+
 	// Session state changes rarely; emitting it on every 150ms tick would make
 	// the sidebar re-render for no reason.
 	if changed {
 		a.emit("session:state", session)
 	}
+	if roomsChanged {
+		a.emit("rooms:list", rooms)
+	}
 	return snap
 }
 
-func (a *App) peerRow(meta protocol.FileMeta, peerID string, owned uint32, peers map[string]protocol.PeerInfo) PeerRow {
+func buildPeerRow(meta protocol.FileMeta, peerID string, owned uint32, peers map[string]protocol.PeerInfo, peerDown, peerUp map[string]float64) PeerRow {
 	row := PeerRow{
 		FileID: meta.ID,
 		PeerID: peerID,
@@ -815,25 +1081,57 @@ func (a *App) peerRow(meta protocol.FileMeta, peerID string, owned uint32, peers
 			row.Role = "Leecher"
 		}
 	}
-	row.DownBps = a.rates.peerDown(peerID)
-	row.UpBps = a.rates.peerUp(peerID)
+	row.DownBps = peerDown[peerID]
+	row.UpBps = peerUp[peerID]
 	return row
+}
+
+func roomsEqual(a, b []RoomState) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
+func (a *App) activeSession() *roomSession {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.sessions[a.activeRoomID]
+}
+
+func (a *App) sessionFor(roomID string) *roomSession {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if roomID == "" {
+		roomID = a.activeRoomID
+	}
+	return a.sessions[roomID]
+}
+
 func (a *App) currentNode() *p2p.Node {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.node
+	return a.nodes[a.activeRoomID]
 }
 
 func (a *App) emit(name string, payload any) {
 	a.mu.RLock()
 	ctx := a.ctx
+	fn := a.emitFn
 	a.mu.RUnlock()
+	if fn != nil {
+		fn(name, payload)
+		return
+	}
 	if ctx == nil {
 		return
 	}

@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { FolderOpen, Loader2 } from "lucide-react";
 import { api } from "../lib/bridge";
 import { groupCode } from "../lib/format";
+import { useBitfieldStore } from "../store/bitfield";
 import { useSessionStore } from "../store/session";
+import { useTransferStore } from "../store/transfer";
 import { useUiStore } from "../store/ui";
 import { CloseButton } from "./TopToolbar";
 import type { DialogKind } from "../types";
@@ -10,6 +12,8 @@ import type { DialogKind } from "../types";
 export function RoomDialog({ kind }: { kind: Exclude<DialogKind, null> }) {
     const close = () => useUiStore.getState().openDialog(null);
     const setRoom = useSessionStore((s) => s.setRoom);
+    const setRooms = useSessionStore((s) => s.setRooms);
+    const setFiles = useSessionStore((s) => s.setFiles);
     const toast = useUiStore((s) => s.toast);
     const saveDir = useUiStore((s) => s.saveDir);
     const setSaveDir = useUiStore((s) => s.setSaveDir);
@@ -51,7 +55,20 @@ export function RoomDialog({ kind }: { kind: Exclude<DialogKind, null> }) {
                 kind === "create"
                     ? await api.createRoom(normalized)
                     : await api.joinRoom(normalized, normalized);
+            useTransferStore.getState().reset();
+            useBitfieldStore.getState().reset();
+            useUiStore.getState().selectFile("");
             setRoom(room);
+            const [rooms, snapshot, files] = await Promise.all([
+                api.listRooms(),
+                api.getSnapshot(),
+                api.listFiles(),
+            ]);
+            setRooms(rooms);
+            setFiles(files ?? []);
+            if (snapshot.files?.length) {
+                useTransferStore.getState().applySnapshot(snapshot);
+            }
             toast(kind === "create" ? "Đã tạo phòng" : "Đã vào phòng", "success");
             close();
         } catch (error) {

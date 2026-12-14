@@ -10,9 +10,13 @@ export default function App() {
     useEffect(() => {
         const session = useSessionStore.getState();
         const off = [
+            subscribe("rooms:list", (rooms) => {
+                useSessionStore.getState().setRooms(rooms);
+            }),
             subscribe("session:state", (room) => {
-                session.setRoom(room);
-                if (room.phase === "empty") {
+                const prevRoomID = useSessionStore.getState().roomID;
+                useSessionStore.getState().setRoom(room);
+                if (room.phase === "empty" || room.roomID !== prevRoomID) {
                     useTransferStore.getState().reset();
                     useBitfieldStore.getState().reset();
                     useUiStore.getState().selectFile("");
@@ -36,16 +40,18 @@ export default function App() {
 
         (async () => {
             try {
-                const [room, snapshot, relay, files] = await Promise.all([
+                const [room, rooms, snapshot, relay, files] = await Promise.all([
                     api.roomStateNow(),
+                    api.listRooms(),
                     api.getSnapshot(),
                     api.relayInfo(),
                     api.listFiles(),
                 ]);
+                session.setRooms(rooms);
                 session.setRoom(room);
                 session.setRelay(relay);
-                if (snapshot.files.length) useTransferStore.getState().applySnapshot(snapshot);
-                files.forEach((meta) => session.setFile(meta));
+                if (snapshot.files?.length) useTransferStore.getState().applySnapshot(snapshot);
+                session.setFiles(files ?? []);
             } catch {
                 // A browser preview or a backend that is still starting: the mock
                 // backend seeds its own demo state on the first room action.
