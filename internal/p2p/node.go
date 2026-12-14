@@ -26,6 +26,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/huykhanh1602/croc-p2p/internal/chunker"
@@ -120,17 +121,29 @@ type Node struct {
 	served  map[string]int // requester peer -> chunks served to it
 
 	peerConnMu sync.Mutex
-	peerConns  map[string]*peerChunkConn // one reusable serialized chunk stream per peer
+	peerConns  map[string]*peerChunkPool // StreamsPerPeer lanes per peer
+	laneSeq    atomic.Uint64
+
+	// haveCh feeds the debounced bitfield publisher driven by onHave.
+	haveCh   chan string
+	haveOnce sync.Once
 }
 
-// peerChunkConn serializes request/response pairs over one persistent PeerConn.
-// A relay room only provides one tunnel per peer pair, so workers targeting the
-// same peer share this stream while workers for other peers proceed in parallel.
+// peerChunkConn serializes request/response pairs over one persistent PeerConn
+// lane. Each peer keeps StreamsPerPeer independent lanes, each with its own
+// gate, buffered reader and buffered writer, so several chunks can be in flight
+// to the same peer at once.
 type peerChunkConn struct {
+	lane   int
 	gate   chan struct{}
 	conn   protocol.PeerConn
 	reader *bufio.Reader
 	writer *bufio.Writer
+}
+
+// peerChunkPool is the set of data-plane lanes for one peer.
+type peerChunkPool struct {
+	lanes [protocol.StreamsPerPeer]*peerChunkConn
 }
 
 // NewNode creates a Node. Call Create or Join to start it.
@@ -172,11 +185,12 @@ func NewNode(cfg Config) *Node {
 		chunks:     chunks,
 		ctx:        ctx,
 		cancel:     cancel,
-		files:      make(map[string]protocol.FileMeta),
-		holders:    make(map[string]map[string]bool),
-		fetched:    make(map[string]int),
-		served:     make(map[string]int),
-		peerConns:  make(map[string]*peerChunkConn),
+		files:     make(map[string]protocol.FileMeta),
+		holders:   make(map[string]map[string]bool),
+		fetched:   make(map[string]int),
+		served:    make(map[string]int),
+		peerConns: make(map[string]*peerChunkPool),
+		haveCh:    make(chan string, 64),
 	}
 }
 
@@ -241,6 +255,24 @@ func (n *Node) prepareTransport(ctx context.Context, roomID string) error {
 	if n.listenAddr != "" {
 		tr.ListenAddr = n.listenAddr
 	}
+
+	public := ""
+	nat := protocol.NATLAN
+	if n.relayMode {
+		// Discover the STUN public mapping on the shared UDP socket BEFORE QUIC
+		// claims it. Otherwise STUN samples a throw-away socket and we advertise
+		// a port QUIC never listens on, which breaks hole punching.
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		addr, typ, err := tr.PublicAddr(pctx)
+		cancel()
+		if err == nil && addr != nil {
+			public = addr.String()
+			nat = typ
+		}
+	}
+
+	// Bind the same shared UDP socket to the QUIC listener, so the advertised
+	// local/public port is exactly the one QUIC will listen on.
 	if err := tr.Listen(); err != nil {
 		return fmt.Errorf("p2p: start data plane listener: %w", err)
 	}
@@ -250,21 +282,8 @@ func (n *Node) prepareTransport(ctx context.Context, roomID string) error {
 	if addr := tr.LocalAddr(); addr != nil {
 		local = addr.String()
 	}
-
-	public := ""
-	nat := protocol.NATLAN
-	if n.relayMode {
-		// Real multi-machine deployment: discover the STUN public mapping so
-		// peers can hole-punch directly, and record the detected NAT strategy.
-		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		addr, typ, err := tr.PublicAddr(pctx)
-		cancel()
-		if err == nil && addr != nil {
-			public = addr.String()
-			nat = typ
-		} else if local == "" {
-			nat = protocol.NATUnknown
-		}
+	if n.relayMode && local == "" && public == "" {
+		nat = protocol.NATUnknown
 	}
 	logging.Infof("p2p: transport ready local=%q public=%q nat=%s relay=%q", local, public, nat, n.relayAddr)
 	n.room.SetSelfAddress(local, public, nat)
@@ -313,6 +332,7 @@ func (n *Node) attachPlane(peer protocol.PeerInfo) error {
 	n.chunks.SetIdentity(n.roomID, peer.ID)
 	n.chunks.SetFetcher(n.fetchChunk)
 	n.chunks.SetOnHave(n.onHave)
+	n.startHavePublisher()
 	if n.unsubscribe == nil {
 		n.unsubscribe = n.room.Subscribe(n.onControl)
 	}
@@ -371,20 +391,104 @@ func (n *Node) onControl(msg protocol.ControlMessage) {
 	}
 }
 
-// onHave advertises newly downloaded chunks so other peers can fetch from us
-// while our own download is still running (multi-source swarm).
+const (
+	// haveDebounceInterval and haveDebounceBatch bound how often onHave turns
+	// into a full BITFIELD_UPDATE: at most every ~250ms, or as soon as 8
+	// chunks have accumulated.
+	haveDebounceInterval = 250 * time.Millisecond
+	haveDebounceBatch    = 8
+)
+
+// onHave merely enqueues a hint that fileID gained a chunk; it never blocks the
+// download worker. The background publisher coalesces hints and sends one full
+// bitfield update per interval/batch instead of one per 512 KiB chunk.
 func (n *Node) onHave(fileID string, _ uint32) {
-	bits, err := n.chunks.Bitfield(fileID)
-	if err != nil {
+	if fileID == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
-	defer cancel()
-	_ = n.room.PublishBitfield(ctx, protocol.BitfieldUpdate{
-		FileID:   fileID,
-		PeerID:   n.selfID,
-		Bitfield: bits,
+	select {
+	case n.haveCh <- fileID:
+	default:
+		// Queue busy: drop the hint. The next coalesced flush re-reads the
+		// full bitfield, so nothing is lost.
+	}
+}
+
+func (n *Node) startHavePublisher() {
+	n.haveOnce.Do(func() {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			n.havePublishLoop()
+		}()
 	})
+}
+
+func (n *Node) havePublishLoop() {
+	var (
+		timer   *time.Timer
+		timerC  <-chan time.Time
+		pending = make(map[string]struct{})
+		count   int
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	flush := func() {
+		stopTimer()
+		if len(pending) == 0 {
+			count = 0
+			return
+		}
+		for fileID := range pending {
+			bits, err := n.chunks.Bitfield(fileID)
+			if err != nil {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+			if err := n.room.PublishBitfield(ctx, protocol.BitfieldUpdate{
+				FileID:   fileID,
+				PeerID:   n.selfID,
+				Bitfield: bits,
+			}); err != nil {
+				logging.Warnf("p2p: %s: publish bitfield for %s failed: %v", n.selfID, fileID, err)
+			}
+			cancel()
+		}
+		pending = make(map[string]struct{})
+		count = 0
+	}
+	for {
+		select {
+		case <-n.ctx.Done():
+			stopTimer()
+			return
+		case fileID := <-n.haveCh:
+			pending[fileID] = struct{}{}
+			count++
+			if count >= haveDebounceBatch {
+				flush()
+				continue
+			}
+			if timerC == nil {
+				timer = time.NewTimer(haveDebounceInterval)
+				timerC = timer.C
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			flush()
+		}
+	}
 }
 
 // syncFilesToPeer sends FILE_ANNOUNCE and BITFIELD_UPDATE for every file this
@@ -677,6 +781,23 @@ func (n *Node) fetchChunk(ctx context.Context, source protocol.PeerInfo, req pro
 	return resp, err
 }
 
+func (n *Node) poolFor(peerID string) *peerChunkPool {
+	n.peerConnMu.Lock()
+	defer n.peerConnMu.Unlock()
+	if n.peerConns == nil {
+		n.peerConns = make(map[string]*peerChunkPool)
+	}
+	pool := n.peerConns[peerID]
+	if pool == nil {
+		pool = &peerChunkPool{}
+		for i := range pool.lanes {
+			pool.lanes[i] = &peerChunkConn{lane: i, gate: make(chan struct{}, 1)}
+		}
+		n.peerConns[peerID] = pool
+	}
+	return pool
+}
+
 func (n *Node) acquirePeerChunkConn(ctx context.Context, source protocol.PeerInfo) (*peerChunkConn, func(), error) {
 	if n.transport == nil {
 		return nil, nil, fmt.Errorf("p2p: data transport is not running: %w", protocol.ErrP2PUnavailable)
@@ -685,28 +806,38 @@ func (n *Node) acquirePeerChunkConn(ctx context.Context, source protocol.PeerInf
 		return nil, nil, fmt.Errorf("p2p: empty source peer id: %w", protocol.ErrInvalidMessage)
 	}
 
-	n.peerConnMu.Lock()
-	if n.peerConns == nil {
-		n.peerConns = make(map[string]*peerChunkConn)
-	}
-	entry := n.peerConns[source.ID]
-	if entry == nil {
-		entry = &peerChunkConn{gate: make(chan struct{}, 1)}
-		n.peerConns[source.ID] = entry
-	}
-	n.peerConnMu.Unlock()
+	pool := n.poolFor(source.ID)
+	start := int(n.laneSeq.Add(1) % uint64(protocol.StreamsPerPeer))
 
+	// Prefer an idle lane without blocking so several chunks to the same peer
+	// can proceed concurrently.
+	for i := 0; i < protocol.StreamsPerPeer; i++ {
+		entry := pool.lanes[(start+i)%protocol.StreamsPerPeer]
+		select {
+		case entry.gate <- struct{}{}:
+			return n.prepareLane(ctx, entry, source)
+		default:
+		}
+	}
+
+	// All lanes busy: wait for the next rotating lane.
+	entry := pool.lanes[start]
 	select {
 	case entry.gate <- struct{}{}:
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	}
+	return n.prepareLane(ctx, entry, source)
+}
+
+// prepareLane runs with entry.gate held: it dials the lane's connection on
+// first use and returns the lock release function.
+func (n *Node) prepareLane(ctx context.Context, entry *peerChunkConn, source protocol.PeerInfo) (*peerChunkConn, func(), error) {
 	release := func() { <-entry.gate }
 	if err := ctx.Err(); err != nil {
 		release()
 		return nil, nil, err
 	}
-
 	if entry.conn == nil {
 		peer := source
 		if peer.LocalAddr == "" {
@@ -716,17 +847,17 @@ func (n *Node) acquirePeerChunkConn(ctx context.Context, source protocol.PeerInf
 			release()
 			return nil, nil, fmt.Errorf("p2p: no data-plane address for %s: %w", source.ID, protocol.ErrP2PUnavailable)
 		}
-		conn, err := n.transport.GetPeerConn(ctx, peer)
+		conn, err := n.transport.GetPeerConnLane(ctx, peer, entry.lane)
 		if err != nil {
 			release()
-			logging.Errorf("p2p: %s: GetPeerConn(%s) failed: %v", n.selfID, source.ID, err)
+			logging.Errorf("p2p: %s: GetPeerConnLane(%s, lane=%d) failed: %v", n.selfID, source.ID, entry.lane, err)
 			return nil, nil, err
 		}
 		entry.conn = conn
 		entry.reader = bufio.NewReaderSize(conn, chunker.WireBufferSize)
 		entry.writer = bufio.NewWriterSize(conn, chunker.WireBufferSize)
-		logging.Infof("p2p: %s: opened reusable chunk connection to %s (relayed=%v addr=%v)",
-			n.selfID, source.ID, conn.Relayed(), conn.Addr())
+		logging.Infof("p2p: %s: opened reusable chunk lane %d to %s (relayed=%v addr=%v)",
+			n.selfID, entry.lane, source.ID, conn.Relayed(), conn.Addr())
 	}
 	return entry, release, nil
 }
@@ -748,8 +879,8 @@ func (n *Node) requestChunk(entry *peerChunkConn, source protocol.PeerInfo, req 
 	}
 	switch msgType {
 	case chunker.WireTypeData:
-		var resp protocol.ChunkData
-		if err := json.Unmarshal(payload, &resp); err != nil {
+		resp, err := chunker.DecodeChunkData(payload)
+		if err != nil {
 			return false, protocol.ChunkData{}, fmt.Errorf("p2p: decode chunk data from %s: %w", source.ID, err)
 		}
 		n.countFetch(source.ID)
@@ -900,11 +1031,15 @@ func (n *Node) Close() error {
 
 func (n *Node) closePeerChunkConns() {
 	n.peerConnMu.Lock()
-	entries := make([]*peerChunkConn, 0, len(n.peerConns))
-	for _, entry := range n.peerConns {
-		entries = append(entries, entry)
+	entries := make([]*peerChunkConn, 0, len(n.peerConns)*protocol.StreamsPerPeer)
+	for _, pool := range n.peerConns {
+		for _, entry := range pool.lanes {
+			if entry != nil {
+				entries = append(entries, entry)
+			}
+		}
 	}
-	n.peerConns = make(map[string]*peerChunkConn)
+	n.peerConns = make(map[string]*peerChunkPool)
 	n.peerConnMu.Unlock()
 
 	for _, entry := range entries {

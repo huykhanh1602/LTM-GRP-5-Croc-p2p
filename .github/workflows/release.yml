@@ -20,7 +20,7 @@ jobs:
             fail-fast: false
             matrix:
                 include:
-                    # v1.0.4 ships Windows only. Re-add the Linux/macOS entries
+                    # v1.0.5 ships Windows only. Re-add the Linux/macOS entries
                     # below to publish multi-platform builds again.
                     - name: windows-amd64
                       os: windows-latest

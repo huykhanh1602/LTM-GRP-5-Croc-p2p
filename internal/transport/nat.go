@@ -55,6 +55,10 @@ const (
 	defaultHolePunchTimeout = 4 * time.Second
 	defaultPunchInterval    = 100 * time.Millisecond
 
+	// natKeepaliveInterval refreshes the shared UDP socket's NAT mapping by
+	// sending a tiny datagram to the STUN server that answered discovery.
+	natKeepaliveInterval = 15 * time.Second
+
 	// relayPreferenceTTL remembers a peer that recently needed the relay
 	// fallback so subsequent chunk requests skip the slow direct attempts.
 	relayPreferenceTTL = 30 * time.Second
@@ -109,6 +113,9 @@ type Transport struct {
 	localAddr  net.Addr
 	publicAddr net.Addr
 	natType    protocol.NATType
+	// keepaliveAddr is the STUN endpoint that answered discovery; periodic
+	// datagrams to it keep the shared socket's NAT pinhole alive.
+	keepaliveAddr net.Addr
 
 	setupMu       sync.Mutex
 	closed        bool
@@ -117,6 +124,12 @@ type Transport struct {
 	listener      *quic.Listener
 	clientTLSConf *tls.Config
 	serverTLSConf *tls.Config
+	keepaliveOnce sync.Once
+
+	// peerConnMu guards peerConns, the cache of direct QUIC connections keyed
+	// by peer ID. Every lane opens an independent stream on the same connection.
+	peerConnMu sync.Mutex
+	peerConns  map[string]*quic.Conn
 
 	acceptOnce   sync.Once
 	acceptCh     chan protocol.PeerConn
@@ -127,7 +140,7 @@ type Transport struct {
 	wg           sync.WaitGroup
 
 	relayLockMu    sync.Mutex
-	relaySlots     map[string]chan struct{}
+	relaySlots     map[relaySlotKey]chan struct{}
 	relayPreferred map[string]time.Time
 }
 
@@ -249,7 +262,41 @@ func (t *Transport) ensureQUICLocked() error {
 	}
 	t.quicTransport = tr
 	t.listener = listener
+	t.keepaliveOnce.Do(func() {
+		t.wg.Add(1)
+		go t.natKeepaliveLoop()
+	})
 	return nil
+}
+
+// natKeepaliveLoop keeps the shared UDP socket's NAT mapping alive so peers
+// can still reach our advertised public port after a quiet period. It is
+// started once the QUIC listener claims the socket.
+func (t *Transport) natKeepaliveLoop() {
+	defer t.wg.Done()
+	ticker := time.NewTicker(natKeepaliveInterval)
+	defer ticker.Stop()
+	payload := []byte("croc-p2p/keepalive")
+	for {
+		select {
+		case <-t.closedCh:
+			return
+		case <-t.acceptCtx.Done():
+			return
+		case <-ticker.C:
+			t.mu.RLock()
+			target := t.keepaliveAddr
+			t.mu.RUnlock()
+			if target == nil {
+				continue
+			}
+			tr, err := t.quicTransportRef()
+			if err != nil {
+				return
+			}
+			_, _ = tr.WriteTo(payload, target)
+		}
+	}
 }
 
 func (t *Transport) quicTransportRef() (*quic.Transport, error) {
@@ -441,9 +488,10 @@ func (t *Transport) discoverSTUN(ctx context.Context, pc net.PacketConn, servers
 	}
 
 	var (
-		first    *net.UDPAddr
-		firstSrv int = -1
-		lastErr  error
+		first       *net.UDPAddr
+		firstSrv    int = -1
+		firstTarget net.Addr
+		lastErr     error
 	)
 
 	// First sample over the shared socket, unless QUIC has already claimed it.
@@ -466,6 +514,7 @@ func (t *Transport) discoverSTUN(ctx context.Context, pc net.PacketConn, servers
 			}
 			first = addr
 			firstSrv = i
+			firstTarget = remote
 			break
 		}
 	} else {
@@ -488,6 +537,12 @@ func (t *Transport) discoverSTUN(ctx context.Context, pc net.PacketConn, servers
 			lastErr = errors.New("no stun server responded")
 		}
 		return nil, protocol.NATUnknown, lastErr
+	}
+	if firstTarget != nil {
+		// Remember where to send NAT keepalives from the shared socket.
+		t.mu.Lock()
+		t.keepaliveAddr = firstTarget
+		t.mu.Unlock()
 	}
 
 	nat := protocol.NATSTUN
@@ -720,11 +775,22 @@ func LocalIPs() ([]net.IP, error) {
 // Peer connections
 // ---------------------------------------------------------------------------
 
-// GetPeerConn opens an E2EE data channel to peer, trying LAN, hole punching
-// and finally the relay.
+// GetPeerConn opens an E2EE data channel to peer on lane 0, trying LAN, hole
+// punching and finally the relay.
 func (t *Transport) GetPeerConn(ctx context.Context, peer protocol.PeerInfo) (protocol.PeerConn, error) {
+	return t.GetPeerConnLane(ctx, peer, 0)
+}
+
+// GetPeerConnLane is GetPeerConn for a specific data-plane lane. Each lane gets
+// its own independent QUIC stream (on a shared direct QUIC connection) or its
+// own relay TCP tunnel, so up to StreamsPerPeer chunks can fly to one peer at
+// the same time.
+func (t *Transport) GetPeerConnLane(ctx context.Context, peer protocol.PeerInfo, lane int) (protocol.PeerConn, error) {
 	if peer.ID == "" {
 		return nil, fmt.Errorf("transport: peer id is required: %w", protocol.ErrInvalidMessage)
+	}
+	if lane < 0 {
+		lane = 0
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -733,15 +799,15 @@ func (t *Transport) GetPeerConn(ctx context.Context, peer protocol.PeerInfo) (pr
 	// Fast path: a recent relay fallback means direct attempts are unlikely to
 	// work, so skip them (saves seconds per chunk on hard NATs).
 	if t.relayPreferredFor(peer.ID) {
-		logging.Infof("transport: %s -> %s: relay preferred (recent fallback), using relay", t.SelfID, peer.ID)
-		return t.dialRelayPeer(ctx, peer)
+		logging.Infof("transport: %s -> %s: relay preferred (recent fallback), using relay lane=%d", t.SelfID, peer.ID, lane)
+		return t.dialRelayPeer(ctx, peer, lane)
 	}
 
 	// Step 1: LAN priority with a short timeout.
 	if peer.LocalAddr != "" {
-		if conn, err := t.dialDirect(ctx, peer.LocalAddr, t.lanTimeout(), false); err == nil {
-			logging.Infof("transport: %s -> %s: direct QUIC (LAN %s) succeeded", t.SelfID, peer.ID, peer.LocalAddr)
-			return t.openStream(ctx, conn, peer.ID)
+		if conn, err := t.directStream(ctx, peer, peer.LocalAddr, t.lanTimeout(), false); err == nil {
+			logging.Infof("transport: %s -> %s: direct QUIC (LAN %s) lane=%d succeeded", t.SelfID, peer.ID, peer.LocalAddr, lane)
+			return conn, nil
 		} else {
 			logging.Warnf("transport: %s -> %s: LAN direct (%s) failed: %v", t.SelfID, peer.ID, peer.LocalAddr, err)
 		}
@@ -749,19 +815,104 @@ func (t *Transport) GetPeerConn(ctx context.Context, peer protocol.PeerInfo) (pr
 
 	// Step 2: STUN-assisted simultaneous UDP hole punching. Signal the remote
 	// peer so it fires probes towards our public mapping at the same time.
+	punchFailed := false
 	if peer.Addr != "" {
 		t.sendPunchSyn(peer)
-		if conn, err := t.dialDirect(ctx, peer.Addr, t.holePunchTimeout(), true); err == nil {
-			logging.Infof("transport: %s -> %s: STUN hole punching (%s) succeeded", t.SelfID, peer.ID, peer.Addr)
-			return t.openStream(ctx, conn, peer.ID)
+		if conn, err := t.directStream(ctx, peer, peer.Addr, t.holePunchTimeout(), true); err == nil {
+			logging.Infof("transport: %s -> %s: STUN hole punching (%s) lane=%d succeeded", t.SelfID, peer.ID, peer.Addr, lane)
+			return conn, nil
 		} else {
+			punchFailed = true
 			logging.Warnf("transport: %s -> %s: STUN hole punching (%s) failed: %v", t.SelfID, peer.ID, peer.Addr, err)
 		}
 	}
 
-	// Step 3: relay fallback.
-	logging.Infof("transport: %s -> %s: falling back to croc relay", t.SelfID, peer.ID)
-	return t.dialRelayPeer(ctx, peer)
+	// Step 3: relay fallback. Only remember the relay preference when hole
+	// punching was actually attempted and failed (a peer with no public address
+	// or a LAN failure alone is not proof the NAT is hard).
+	if punchFailed {
+		t.markRelayPreferred(peer.ID)
+	}
+	logging.Infof("transport: %s -> %s: falling back to croc relay lane=%d", t.SelfID, peer.ID, lane)
+	return t.dialRelayPeer(ctx, peer, lane)
+}
+
+// directStream opens one stream on the cached direct QUIC connection to peer,
+// dialing (and caching) the connection on first use. A stale cached connection
+// is evicted and dialed once more before the error is surfaced.
+func (t *Transport) directStream(ctx context.Context, peer protocol.PeerInfo, addrStr string, timeout time.Duration, punch bool) (protocol.PeerConn, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, cached, err := t.quicConnForPeer(ctx, peer.ID, addrStr, timeout, punch)
+		if err != nil {
+			return nil, err
+		}
+		pc, err := t.openStream(ctx, conn, peer.ID)
+		if err == nil {
+			return pc, nil
+		}
+		lastErr = err
+		t.evictPeerQuicConn(peer.ID, conn)
+		if !cached {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (t *Transport) getPeerQuicConn(peerID string) *quic.Conn {
+	t.peerConnMu.Lock()
+	defer t.peerConnMu.Unlock()
+	conn := t.peerConns[peerID]
+	if conn == nil {
+		return nil
+	}
+	if conn.Context().Err() != nil {
+		delete(t.peerConns, peerID)
+		return nil
+	}
+	return conn
+}
+
+func (t *Transport) storePeerQuicConn(peerID string, conn *quic.Conn) *quic.Conn {
+	t.peerConnMu.Lock()
+	defer t.peerConnMu.Unlock()
+	if t.peerConns == nil {
+		t.peerConns = make(map[string]*quic.Conn)
+	}
+	if existing := t.peerConns[peerID]; existing != nil && existing.Context().Err() == nil {
+		return existing
+	}
+	t.peerConns[peerID] = conn
+	return conn
+}
+
+func (t *Transport) evictPeerQuicConn(peerID string, conn *quic.Conn) {
+	t.peerConnMu.Lock()
+	if t.peerConns[peerID] == conn {
+		delete(t.peerConns, peerID)
+	}
+	t.peerConnMu.Unlock()
+	_ = conn.CloseWithError(0, "replace")
+}
+
+// quicConnForPeer returns the cached direct connection to peerID, dialing a
+// fresh one when absent. cached reports whether the winner came from the cache
+// (including a concurrent dial that won the race).
+func (t *Transport) quicConnForPeer(ctx context.Context, peerID, addrStr string, timeout time.Duration, punch bool) (conn *quic.Conn, cached bool, err error) {
+	if existing := t.getPeerQuicConn(peerID); existing != nil {
+		return existing, true, nil
+	}
+	fresh, err := t.dialDirect(ctx, addrStr, timeout, punch)
+	if err != nil {
+		return nil, false, err
+	}
+	winner := t.storePeerQuicConn(peerID, fresh)
+	if winner != fresh {
+		_ = fresh.CloseWithError(0, "duplicate direct connection")
+		return winner, true, nil
+	}
+	return fresh, false, nil
 }
 
 func (t *Transport) lanTimeout() time.Duration {
@@ -871,18 +1022,21 @@ func (t *Transport) sendPunchProbes(ctx context.Context, addr net.Addr, stop <-c
 func (t *Transport) openStream(ctx context.Context, conn *quic.Conn, peerID string) (protocol.PeerConn, error) {
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = conn.CloseWithError(0, "open stream failed")
 		return nil, fmt.Errorf("transport: open quic stream to %s: %w", peerID, err)
 	}
 	// QUIC streams only become visible to the peer once bytes are written, and
 	// this hello also lets the acceptor learn our peer ID for PeerConn.PeerID().
 	if err := writeHello(stream, t.SelfID); err != nil {
-		_ = conn.CloseWithError(0, "hello failed")
+		_ = stream.Close()
 		return nil, fmt.Errorf("transport: send hello to %s: %w", peerID, err)
 	}
 	addr := conn.RemoteAddr()
 	return t.wrapStream(stream, peerID, addr, false, func() error {
-		return conn.CloseWithError(0, "closed")
+		// The QUIC connection is shared by all lanes; closing one lane's
+		// PeerConn must only tear down its own stream.
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		return nil
 	}), nil
 }
 
@@ -963,19 +1117,33 @@ func (t *Transport) acceptPump() {
 	}
 }
 
+// acceptQUICConn accepts every stream the peer opens on one QUIC connection.
+// A direct connection is reused for all StreamsPerPeer lanes, so each lane's
+// stream becomes its own PeerConn.
 func (t *Transport) acceptQUICConn(conn *quic.Conn) {
-	sctx, cancel := context.WithTimeout(t.acceptCtx, 30*time.Second)
-	defer cancel()
-	stream, err := conn.AcceptStream(sctx)
-	if err != nil {
-		_ = conn.CloseWithError(0, "accept stream failed")
-		return
+	stopClose := context.AfterFunc(t.acceptCtx, func() {
+		_ = conn.CloseWithError(0, "transport closed")
+	})
+	defer stopClose()
+	for {
+		stream, err := conn.AcceptStream(t.acceptCtx)
+		if err != nil {
+			return
+		}
+		t.wg.Add(1)
+		go func(s *quic.Stream) {
+			defer t.wg.Done()
+			t.handleInboundStream(conn, s)
+		}(stream)
 	}
+}
+
+func (t *Transport) handleInboundStream(conn *quic.Conn, stream *quic.Stream) {
 	// Bound the hello read, then clear the deadline for the long-lived stream.
 	_ = stream.SetReadDeadline(time.Now().Add(30 * time.Second))
 	peerID, err := readHello(stream)
 	if err != nil {
-		_ = conn.CloseWithError(0, "hello failed")
+		_ = stream.Close()
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
@@ -984,7 +1152,9 @@ func (t *Transport) acceptQUICConn(conn *quic.Conn) {
 		peerID = remote.String()
 	}
 	t.pushAccept(t.wrapStream(stream, peerID, remote, false, func() error {
-		return conn.CloseWithError(0, "closed")
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		return nil
 	}))
 }
 
@@ -1008,12 +1178,13 @@ func (t *Transport) AcceptPeer(ctx context.Context) (io.ReadWriteCloser, protoco
 // Relay fallback
 // ---------------------------------------------------------------------------
 
-func (t *Transport) dialRelayPeer(ctx context.Context, peer protocol.PeerInfo) (protocol.PeerConn, error) {
-	// Serialize relay usage per peer: the croc relay holds only two endpoints
-	// per room, so concurrent chunk requests to the same peer must queue.
-	slot, err := t.acquireRelaySlot(ctx, peer.ID)
+func (t *Transport) dialRelayPeer(ctx context.Context, peer protocol.PeerInfo, lane int) (protocol.PeerConn, error) {
+	// Serialize relay usage per (peer, lane): the croc relay holds only two
+	// endpoints per room, so concurrent chunk requests on the same lane must
+	// queue, while different lanes use distinct rooms and proceed in parallel.
+	slot, err := t.acquireRelaySlot(ctx, peer.ID, lane)
 	if err != nil {
-		return nil, fmt.Errorf("transport: relay fallback to %s: acquire slot: %w", peer.ID, err)
+		return nil, fmt.Errorf("transport: relay fallback to %s (lane %d): acquire slot: %w", peer.ID, lane, err)
 	}
 	release := wrapRelease(slot)
 
@@ -1021,12 +1192,12 @@ func (t *Transport) dialRelayPeer(ctx context.Context, peer protocol.PeerInfo) (
 	if relay == "" {
 		relay = protocol.DefaultRelay
 	}
-	room := relayRoomName(t.RoomID, t.SelfID, peer.ID)
+	room := relayRoomName(t.RoomID, t.SelfID, peer.ID, lane)
 
 	// Tell the remote peer to join the exact same data room so both ends of
 	// the 2-peer croc tunnel are present (without this the relay room holds
 	// only us and no Data Plane connection is ever established).
-	t.sendRelayReady(peer.ID)
+	t.sendRelayReady(peer.ID, lane)
 
 	var rw io.ReadWriteCloser
 	if t.RelayDial != nil {
@@ -1040,7 +1211,6 @@ func (t *Transport) dialRelayPeer(ctx context.Context, peer protocol.PeerInfo) (
 		return nil, fmt.Errorf("transport: relay fallback to %s failed: %w", peer.ID, err)
 	}
 	logging.Infof("transport: %s -> %s: relay data tunnel up on room=%q", t.SelfID, peer.ID, room)
-	t.markRelayPreferred(peer.ID)
 	return t.wrapStream(rw, peer.ID, relayNetAddr(relay), true, func() error {
 		release()
 		return nil
@@ -1088,24 +1258,28 @@ func (t *Transport) handleRelayDataReady(msg protocol.ControlMessage) {
 	if peerID == "" {
 		return
 	}
-	logging.Infof("transport: %s: RELAY_DATA_READY from %s, joining relay data room", t.SelfID, peerID)
+	lane := msg.Lane
+	if lane < 0 {
+		lane = 0
+	}
+	logging.Infof("transport: %s: RELAY_DATA_READY from %s lane=%d, joining relay data room", t.SelfID, peerID, lane)
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
-		conn, err := t.acceptRelayPeer(peerID)
+		conn, err := t.acceptRelayPeer(peerID, lane)
 		if err != nil {
-			logging.Errorf("transport: %s: relay data room join for %s failed: %v", t.SelfID, peerID, err)
+			logging.Errorf("transport: %s: relay data room join for %s lane=%d failed: %v", t.SelfID, peerID, lane, err)
 			return
 		}
 		t.pushAccept(conn)
 	}()
 }
 
-// acceptRelayPeer dials the deterministic relay data room and wraps the tunnel
-// in E2EE. The per-peer slot serializes relay usage so the 2-peer croc room sees
-// exactly one connection per peer pair at any time.
-func (t *Transport) acceptRelayPeer(peerID string) (protocol.PeerConn, error) {
-	slot, err := t.acquireRelaySlot(t.acceptCtx, peerID)
+// acceptRelayPeer dials the deterministic relay data room for (peer, lane) and
+// wraps the tunnel in E2EE. The per-(peer, lane) slot serializes relay usage so
+// each 2-peer croc room sees exactly one connection per lane at any time.
+func (t *Transport) acceptRelayPeer(peerID string, lane int) (protocol.PeerConn, error) {
+	slot, err := t.acquireRelaySlot(t.acceptCtx, peerID, lane)
 	if err != nil {
 		return nil, err
 	}
@@ -1115,7 +1289,7 @@ func (t *Transport) acceptRelayPeer(peerID string) (protocol.PeerConn, error) {
 	if relay == "" {
 		relay = protocol.DefaultRelay
 	}
-	room := relayRoomName(t.RoomID, t.SelfID, peerID)
+	room := relayRoomName(t.RoomID, t.SelfID, peerID, lane)
 
 	dialCtx, cancel := context.WithTimeout(t.acceptCtx, 30*time.Second)
 	defer cancel()
@@ -1178,27 +1352,36 @@ func (t *Transport) sendPunchSyn(peer protocol.PeerInfo) {
 	t.signalPeer(peer.ID, *msg)
 }
 
-func (t *Transport) sendRelayReady(peerID string) {
+func (t *Transport) sendRelayReady(peerID string, lane int) {
 	msg := protocol.NewControlMessage(protocol.MsgRelayDataReady, t.RoomID, t.SelfID)
+	msg.Lane = lane
 	t.signalPeer(peerID, *msg)
 }
 
-func (t *Transport) relaySlotFor(peerID string) chan struct{} {
+// relaySlotKey identifies one relay tunnel slot: a peer pair can have up to
+// StreamsPerPeer parallel relay lanes.
+type relaySlotKey struct {
+	peerID string
+	lane   int
+}
+
+func (t *Transport) relaySlotFor(peerID string, lane int) chan struct{} {
 	t.relayLockMu.Lock()
 	defer t.relayLockMu.Unlock()
 	if t.relaySlots == nil {
-		t.relaySlots = make(map[string]chan struct{})
+		t.relaySlots = make(map[relaySlotKey]chan struct{})
 	}
-	ch, ok := t.relaySlots[peerID]
+	key := relaySlotKey{peerID: peerID, lane: lane}
+	ch, ok := t.relaySlots[key]
 	if !ok {
 		ch = make(chan struct{}, 1)
-		t.relaySlots[peerID] = ch
+		t.relaySlots[key] = ch
 	}
 	return ch
 }
 
-func (t *Transport) acquireRelaySlot(ctx context.Context, peerID string) (func(), error) {
-	ch := t.relaySlotFor(peerID)
+func (t *Transport) acquireRelaySlot(ctx context.Context, peerID string, lane int) (func(), error) {
+	ch := t.relaySlotFor(peerID, lane)
 	select {
 	case ch <- struct{}{}:
 		return func() { <-ch }, nil
@@ -1238,8 +1421,8 @@ func (t *Transport) relayPreferredFor(peerID string) bool {
 }
 
 // relayRoomName builds the deterministic data-room name shared by both peers,
-// e.g. "<roomID>#data-<minID>-<maxID>".
-func relayRoomName(roomID, selfID, peerID string) string {
+// e.g. "<roomID>#data-<minID>-<maxID>-<lane>".
+func relayRoomName(roomID, selfID, peerID string, lane int) string {
 	small, large := selfID, peerID
 	if large < small {
 		small, large = large, small
@@ -1247,7 +1430,7 @@ func relayRoomName(roomID, selfID, peerID string) string {
 	if roomID == "" {
 		roomID = "croc-p2p"
 	}
-	return fmt.Sprintf("%s#data-%s-%s", roomID, small, large)
+	return fmt.Sprintf("%s#data-%s-%s-%d", roomID, small, large, lane)
 }
 
 func relayNetAddr(addr string) net.Addr {
@@ -1496,6 +1679,15 @@ func (t *Transport) Close() error {
 	}
 	if pc != nil {
 		_ = pc.Close()
+	}
+
+	// Close cached direct QUIC connections so their streams unblock.
+	t.peerConnMu.Lock()
+	conns := t.peerConns
+	t.peerConns = nil
+	t.peerConnMu.Unlock()
+	for _, c := range conns {
+		_ = c.CloseWithError(0, "transport closed")
 	}
 
 	t.wg.Wait()

@@ -32,6 +32,11 @@ const (
 	defaultWireTimeout = 15 * time.Second
 	// WireBufferSize reduces small read/write calls on persistent chunk streams.
 	WireBufferSize = 64 * 1024
+
+	// chunkDataHeaderSize is the fixed part of a data frame body:
+	// fileIDLen(2) + chunkIndex(4) + payloadLen(4) + hash(32) = 42 bytes,
+	// followed by the raw chunk bytes. fileID itself follows the length field.
+	chunkDataHeaderSize = 2 + 4 + 4 + sha256.Size
 )
 
 // WriteChunkRequest serializes and writes a ChunkRequest frame to w.
@@ -43,13 +48,83 @@ func WriteChunkRequest(w io.Writer, req protocol.ChunkRequest) error {
 	return writeFrame(w, WireTypeRequest, payload)
 }
 
-// WriteChunkData serializes and writes a ChunkData frame to w.
+// WriteChunkData writes a ChunkData frame in a pure binary layout:
+//
+//	[frameLen uint32][msgType=2][fileIDLen uint16][fileID][chunkIndex uint32]
+//	[payloadLen uint32][hash 32][raw payload bytes]
+//
+// The whole frame is assembled into one contiguous buffer and written with a
+// single Write call, so a 512 KiB chunk becomes exactly one AES-256-GCM frame
+// on the encrypted stream instead of a dozen small ones.
 func WriteChunkData(w io.Writer, data protocol.ChunkData) error {
-	payload, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("chunker wire: marshal data: %w", err)
+	fileID := []byte(data.FileID)
+	if len(fileID) > 0xffff {
+		return fmt.Errorf("chunker wire: file id too long (%d bytes)", len(fileID))
 	}
-	return writeFrame(w, WireTypeData, payload)
+	payloadLen := len(data.Data)
+	bodyLen := 1 + chunkDataHeaderSize + len(fileID) + payloadLen
+	if bodyLen > maxWireFrame {
+		return fmt.Errorf("chunker wire: frame too large (%d bytes)", bodyLen)
+	}
+	total := 4 + bodyLen
+	buf := make([]byte, total)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(bodyLen))
+	off := 4
+	buf[off] = WireTypeData
+	off++
+	binary.BigEndian.PutUint16(buf[off:off+2], uint16(len(fileID)))
+	off += 2
+	copy(buf[off:], fileID)
+	off += len(fileID)
+	binary.BigEndian.PutUint32(buf[off:off+4], data.Index)
+	off += 4
+	binary.BigEndian.PutUint32(buf[off:off+4], uint32(payloadLen))
+	off += 4
+
+	var hash [sha256.Size]byte
+	if decoded, err := hex.DecodeString(data.SHA256); err == nil && len(decoded) == sha256.Size {
+		copy(hash[:], decoded)
+	} else {
+		hash = sha256.Sum256(data.Data)
+	}
+	copy(buf[off:off+sha256.Size], hash[:])
+	off += sha256.Size
+	copy(buf[off:], data.Data)
+
+	if _, err := w.Write(buf); err != nil {
+		return fmt.Errorf("chunker wire: write data frame: %w", err)
+	}
+	return nil
+}
+
+// DecodeChunkData decodes the binary body returned by ReadChunkMessage for a
+// WireTypeData frame.
+func DecodeChunkData(payload []byte) (protocol.ChunkData, error) {
+	if len(payload) < chunkDataHeaderSize {
+		return protocol.ChunkData{}, fmt.Errorf("chunker wire: data frame too short (%d bytes)", len(payload))
+	}
+	fileIDLen := int(binary.BigEndian.Uint16(payload[0:2]))
+	off := 2
+	if len(payload) < off+fileIDLen+chunkDataHeaderSize-2 {
+		return protocol.ChunkData{}, fmt.Errorf("chunker wire: truncated data frame header")
+	}
+	fileID := string(payload[off : off+fileIDLen])
+	off += fileIDLen
+	index := binary.BigEndian.Uint32(payload[off : off+4])
+	off += 4
+	payloadLen := binary.BigEndian.Uint32(payload[off : off+4])
+	off += 4
+	hash := payload[off : off+sha256.Size]
+	off += sha256.Size
+	if uint64(payloadLen) > uint64(maxWireFrame) || int(payloadLen) != len(payload)-off {
+		return protocol.ChunkData{}, fmt.Errorf("chunker wire: invalid data payload length %d (have %d)", payloadLen, len(payload)-off)
+	}
+	return protocol.ChunkData{
+		FileID: fileID,
+		Index:  index,
+		Data:   payload[off : off+int(payloadLen)],
+		SHA256: hex.EncodeToString(hash),
+	}, nil
 }
 
 // WriteChunkError serializes and writes an error message frame to w.
@@ -57,7 +132,9 @@ func WriteChunkError(w io.Writer, errMsg string) error {
 	return writeFrame(w, WireTypeError, []byte(errMsg))
 }
 
-// ReadChunkMessage reads a single framed chunk message from r.
+// ReadChunkMessage reads a single framed chunk message from r. The returned
+// payload is the frame body after the one-byte message type: JSON for requests
+// and errors, and the binary layout decoded by DecodeChunkData for data frames.
 func ReadChunkMessage(r io.Reader) (byte, []byte, error) {
 	var header [5]byte // 4-byte length + 1-byte message type
 	if _, err := io.ReadFull(r, header[:]); err != nil {
@@ -81,17 +158,12 @@ func writeFrame(w io.Writer, msgType byte, payload []byte) error {
 	if totalLen > maxWireFrame {
 		return fmt.Errorf("chunker wire: frame too large (%d bytes)", totalLen)
 	}
-	var header [5]byte
-	binary.BigEndian.PutUint32(header[:4], totalLen)
-	header[4] = msgType
-
-	if _, err := w.Write(header[:]); err != nil {
-		return fmt.Errorf("chunker wire: write header: %w", err)
-	}
-	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return fmt.Errorf("chunker wire: write payload: %w", err)
-		}
+	buf := make([]byte, 5+len(payload))
+	binary.BigEndian.PutUint32(buf[:4], totalLen)
+	buf[4] = msgType
+	copy(buf[5:], payload)
+	if _, err := w.Write(buf); err != nil {
+		return fmt.Errorf("chunker wire: write frame: %w", err)
 	}
 	return nil
 }
@@ -206,8 +278,8 @@ func NewTransportFetcher(tp protocol.TransportProvider, roomID, selfID string) F
 
 		switch msgType {
 		case WireTypeData:
-			var resp protocol.ChunkData
-			if err := json.Unmarshal(payload, &resp); err != nil {
+			resp, err := DecodeChunkData(payload)
+			if err != nil {
 				return protocol.ChunkData{}, fmt.Errorf("chunker: decode chunk data from %s: %w", source.ID, err)
 			}
 			return resp, nil

@@ -36,8 +36,10 @@ const (
 	// hostile FILE_ANNOUNCE cannot make us allocate absurd buffers.
 	maxChunkSize = 64 << 20
 
-	defaultWorkers      = 8
-	defaultPeerInflight = 4
+	// defaultWorkers lets several peers each run StreamsPerPeer (4) chunks in
+	// parallel: with 16 workers up to 4 chunks fly to each of 4 peers at once.
+	defaultWorkers      = 16
+	defaultPeerInflight = protocol.StreamsPerPeer
 
 	// Limits for peer announcements that arrive before the file is registered
 	// (see pendingFile). They bound memory because the data comes from the network.
@@ -78,7 +80,10 @@ type Manager struct {
 // shared file is read from the original path (read-only) and a downloaded file
 // is written straight into a preallocated .part file with WriteAt.
 type fileState struct {
-	meta     protocol.FileMeta
+	meta protocol.FileMeta
+	// fileMu guards file/path/readOnly so AssembleFile can swap the backing
+	// handle (closed .part -> reopened finished file) while readers are active.
+	fileMu   sync.RWMutex
 	file     *os.File // backing file: source (read-only) or .part (read/write)
 	path     string
 	readOnly bool
@@ -286,7 +291,34 @@ func (m *Manager) ReadChunk(fileID string, index uint32) ([]byte, error) {
 	if len(buf) == 0 {
 		return buf, nil
 	}
-	n, err := state.file.ReadAt(buf, int64(index)*int64(state.meta.ChunkSize))
+	state.fileMu.RLock()
+	file := state.file
+	path := state.path
+	if file != nil {
+		n, err := file.ReadAt(buf, int64(index)*int64(state.meta.ChunkSize))
+		state.fileMu.RUnlock()
+		if n < len(buf) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("chunker: read chunk %d: %w", index, err)
+		}
+		return buf, nil
+	}
+	state.fileMu.RUnlock()
+
+	// A completed download is released at its final output path (so Windows
+	// does not keep the user's destination file locked). Open it just for this
+	// read and close it again.
+	if path == "" {
+		return nil, fmt.Errorf("chunker: read chunk %d: no backing file: %w", index, protocol.ErrP2PUnavailable)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("chunker: read chunk %d: open %s: %w", index, path, err)
+	}
+	defer func() { _ = f.Close() }()
+	n, err := f.ReadAt(buf, int64(index)*int64(state.meta.ChunkSize))
 	if n < len(buf) {
 		if err == nil || err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -377,11 +409,14 @@ func (m *Manager) HasAnyChunk(fileID string) bool {
 	return state.bits.Any()
 }
 
-// AssembleFile copies the completed file to outputPath, verifying the
-// whole-file SHA-256 on the way. The output appears atomically (written to
-// outputPath+".tmp" then renamed) and the backing file is kept, so this peer can
-// keep serving chunks to the swarm after it finished downloading.
-func (m *Manager) AssembleFile(fileID, outputPath string) (err error) {
+// AssembleFile finishes a completed download in place: it verifies the
+// whole-file SHA-256 by streaming the .part file through the hasher (no second
+// copy written), then renames the .part file to outputPath and reopens the
+// destination read-only so this peer can keep serving chunks to the swarm.
+//
+// If the destination is on another volume where rename is impossible it falls
+// back to copying the already-verified .part file and removing it.
+func (m *Manager) AssembleFile(fileID, outputPath string) error {
 	state, err := m.state(fileID)
 	if err != nil {
 		return err
@@ -390,10 +425,78 @@ func (m *Manager) AssembleFile(fileID, outputPath string) (err error) {
 		return fmt.Errorf("chunker: %s is missing chunks: %w", fileID, protocol.ErrFileIncomplete)
 	}
 
-	tmpPath := outputPath + ".tmp"
+	// Verify without copying: hash the backing file directly.
+	state.fileMu.RLock()
+	srcFile := state.file
+	if srcFile == nil {
+		state.fileMu.RUnlock()
+		return fmt.Errorf("chunker: file %s has no backing handle: %w", fileID, protocol.ErrP2PUnavailable)
+	}
+	hasher := sha256.New()
+	buf := make([]byte, 1<<20)
+	if _, err := io.CopyBuffer(hasher, io.NewSectionReader(srcFile, 0, state.meta.Size), buf); err != nil {
+		state.fileMu.RUnlock()
+		return fmt.Errorf("chunker: verify %s: %w", fileID, err)
+	}
+	state.fileMu.RUnlock()
+
+	actual := hex.EncodeToString(hasher.Sum(nil))
+	if state.meta.SHA256 != "" && !strings.EqualFold(actual, state.meta.SHA256) {
+		return fmt.Errorf("chunker: assembled sha256 %s != %s: %w", actual, state.meta.SHA256, protocol.ErrChunkHashMismatch)
+	}
+
+	state.fileMu.Lock()
+	if state.path == outputPath {
+		state.fileMu.Unlock()
+		return nil
+	}
+	oldFile := state.file
+	oldPath := state.path
+	if oldFile != nil {
+		if err := oldFile.Sync(); err != nil {
+			state.fileMu.Unlock()
+			return fmt.Errorf("chunker: sync %s: %w", oldPath, err)
+		}
+		if err := oldFile.Close(); err != nil {
+			state.fileMu.Unlock()
+			return fmt.Errorf("chunker: close %s: %w", oldPath, err)
+		}
+		state.file = nil
+	}
+
+	if err := os.Rename(oldPath, outputPath); err != nil {
+		// Cross-device fallback: copy the verified .part to the destination.
+		if copyErr := copyFileAtomic(oldPath, outputPath); copyErr != nil {
+			if f, reopenErr := os.Open(oldPath); reopenErr == nil {
+				state.file = f
+			}
+			state.fileMu.Unlock()
+			return fmt.Errorf("chunker: move %s -> %s: %w (rename: %v)", oldPath, outputPath, copyErr, err)
+		}
+		_ = os.Remove(oldPath)
+	}
+
+	// Leave the file closed and remember its final path: ReadChunk opens it on
+	// demand, so the finished destination is not permanently locked.
+	state.file = nil
+	state.path = outputPath
+	state.readOnly = true
+	state.fileMu.Unlock()
+	return nil
+}
+
+// copyFileAtomic copies src to dst via dst+".tmp" and renames it into place.
+func copyFileAtomic(srcPath, dstPath string) (err error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	tmpPath := dstPath + ".tmp"
 	out, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		return fmt.Errorf("chunker: create %s: %w", tmpPath, err)
+		return err
 	}
 	defer func() {
 		if out != nil {
@@ -403,32 +506,20 @@ func (m *Manager) AssembleFile(fileID, outputPath string) (err error) {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-
-	hasher := sha256.New()
-	src := io.NewSectionReader(state.file, 0, state.meta.Size)
-	written, err := io.Copy(io.MultiWriter(out, hasher), src)
-	if err != nil {
-		return fmt.Errorf("chunker: copy to %s: %w", tmpPath, err)
+	if _, err = io.Copy(out, src); err != nil {
+		return err
 	}
-	if written != state.meta.Size {
-		return fmt.Errorf("chunker: wrote %d bytes, expected %d: %w", written, state.meta.Size, protocol.ErrFileIncomplete)
-	}
-	actual := hex.EncodeToString(hasher.Sum(nil))
-	if state.meta.SHA256 != "" && !strings.EqualFold(actual, state.meta.SHA256) {
-		return fmt.Errorf("chunker: assembled sha256 %s != %s: %w", actual, state.meta.SHA256, protocol.ErrChunkHashMismatch)
-	}
-
 	if err = out.Sync(); err != nil {
-		return fmt.Errorf("chunker: sync %s: %w", tmpPath, err)
+		return err
 	}
 	closeErr := out.Close()
 	out = nil
 	if closeErr != nil {
-		err = fmt.Errorf("chunker: close %s: %w", tmpPath, closeErr)
+		err = closeErr
 		return err
 	}
-	if err = os.Rename(tmpPath, outputPath); err != nil {
-		return fmt.Errorf("chunker: rename to %s: %w", outputPath, err)
+	if err = os.Rename(tmpPath, dstPath); err != nil {
+		return err
 	}
 	return nil
 }
@@ -626,9 +717,19 @@ func (m *Manager) Forget(fileID string) error {
 	if !ok {
 		return nil
 	}
-	err := state.file.Close()
-	if !state.readOnly {
-		if rmErr := os.Remove(state.path); rmErr != nil && err == nil && !os.IsNotExist(rmErr) {
+	state.fileMu.Lock()
+	file := state.file
+	state.file = nil
+	readOnly := state.readOnly
+	path := state.path
+	state.fileMu.Unlock()
+
+	var err error
+	if file != nil {
+		err = file.Close()
+	}
+	if !readOnly {
+		if rmErr := os.Remove(path); rmErr != nil && err == nil && !os.IsNotExist(rmErr) {
 			err = rmErr
 		}
 	}
@@ -644,8 +745,14 @@ func (m *Manager) Close() error {
 
 	var firstErr error
 	for _, state := range files {
-		if err := state.file.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		state.fileMu.Lock()
+		file := state.file
+		state.file = nil
+		state.fileMu.Unlock()
+		if file != nil {
+			if err := file.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	return firstErr
@@ -773,12 +880,23 @@ func (s *fileState) verify(index uint32, data []byte) bool {
 	return bytes.Equal(sum[:], want)
 }
 
-// writeChunk stores a verified chunk at its offset and then marks it owned.
+// writeChunk stores a verified chunk at its offset in one WriteAt call and then
+// marks it owned.
 func (s *fileState) writeChunk(index uint32, data []byte) error {
-	if s.readOnly {
+	s.fileMu.RLock()
+	readOnly := s.readOnly
+	file := s.file
+	if readOnly {
+		s.fileMu.RUnlock()
 		return fmt.Errorf("chunker: %s is a read-only source: %w", s.meta.ID, protocol.ErrInvalidMessage)
 	}
-	if _, err := s.file.WriteAt(data, int64(index)*int64(s.meta.ChunkSize)); err != nil {
+	if file == nil {
+		s.fileMu.RUnlock()
+		return fmt.Errorf("chunker: write chunk %d: no backing file: %w", index, protocol.ErrP2PUnavailable)
+	}
+	_, err := file.WriteAt(data, int64(index)*int64(s.meta.ChunkSize))
+	s.fileMu.RUnlock()
+	if err != nil {
 		return fmt.Errorf("chunker: write chunk %d: %w", index, err)
 	}
 	s.mu.Lock()

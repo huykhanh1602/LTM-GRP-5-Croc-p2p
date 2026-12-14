@@ -25,6 +25,11 @@ const (
 	// ChunkSize is the fixed payload size (512 KiB) used by the swarm.
 	ChunkSize = 512 * 1024
 
+	// StreamsPerPeer is the number of independent data-plane lanes (QUIC
+	// streams or relay TCP channels) opened in parallel to a single peer. Four
+	// 512 KiB chunks can therefore be in flight to the same source at once.
+	StreamsPerPeer = 4
+
 	// RoomKeySize is the AES-256 key length shared by all room members.
 	RoomKeySize = 32
 
@@ -66,8 +71,8 @@ const (
 	// the initiator's public address, opening both NAT pinholes.
 	MsgPunchSyn MessageType = "PUNCH_SYN"
 	// MsgRelayDataReady tells the remote peer to join the deterministic
-	// "<roomID>#data-<minID>-<maxID>" croc relay data room so the relay
-	// fallback tunnel can be paired.
+	// "<roomID>#data-<minID>-<maxID>-<lane>" croc relay data room so the relay
+	// fallback tunnel for that lane can be paired.
 	MsgRelayDataReady MessageType = "RELAY_DATA_READY"
 )
 
@@ -195,6 +200,9 @@ type ControlMessage struct {
 	Type     MessageType `json:"type"`
 	RoomID   string      `json:"room_id,omitempty"`
 	SenderID string      `json:"sender_id,omitempty"`
+	// Lane selects one of the parallel data-plane lanes (0..StreamsPerPeer-1)
+	// for RELAY_DATA_READY signals so both ends pair the same relay room.
+	Lane int `json:"lane,omitempty"`
 	// Term is the coordinator election term this message belongs to; messages
 	// from an older term are ignored. Seq is a per-sender monotonic sequence
 	// number used to drop duplicates and reordered frames.

@@ -93,6 +93,52 @@ func TestDiscoverEndpoints(t *testing.T) {
 	t.Logf("STUN mapping: %s (%s)", eps.Public, eps.NAT)
 }
 
+// TestStunDiscoverySharesQUICSocketPort verifies the fixed hole-punching order:
+// STUN discovery runs on the shared UDP socket BEFORE the QUIC listener claims
+// it, so the advertised local/public port is the exact port QUIC listens on.
+func TestStunDiscoverySharesQUICSocketPort(t *testing.T) {
+	tr := New()
+	tr.ListenAddr = "127.0.0.1:0"
+	tr.Discovery.Timeout = 2 * time.Second
+	defer func() { _ = tr.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Discovery binds the shared UDP socket (and samples STUN over it).
+	eps, err := tr.DiscoverEndpoints(ctx)
+	if err != nil {
+		t.Fatalf("DiscoverEndpoints: %v", err)
+	}
+	epsLocal, ok := eps.LocalAddr.(*net.UDPAddr)
+	if !ok || epsLocal.Port == 0 {
+		t.Fatalf("expected a bound local UDP port, got %v", eps.LocalAddr)
+	}
+
+	// QUIC must reuse the very same socket, keeping the same local port.
+	if err := tr.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	local, ok := tr.LocalAddr().(*net.UDPAddr)
+	if !ok || local.Port == 0 {
+		t.Fatalf("expected a bound QUIC local address, got %v", tr.LocalAddr())
+	}
+	if local.Port != epsLocal.Port {
+		t.Fatalf("QUIC local port %d != discovery socket port %d (STUN sampled a different socket)", local.Port, epsLocal.Port)
+	}
+
+	tr.setupMu.Lock()
+	pc := tr.packetConn
+	tr.setupMu.Unlock()
+	if pc == nil {
+		t.Fatal("shared packetConn is nil after Listen")
+	}
+	pcLocal, ok := pc.LocalAddr().(*net.UDPAddr)
+	if !ok || pcLocal.Port != epsLocal.Port {
+		t.Fatalf("shared packetConn port = %v, want %d", pc.LocalAddr(), epsLocal.Port)
+	}
+}
+
 // TestPeerConnDirectQUIC starts two transports on loopback and verifies that a
 // direct QUIC PeerConn carries data bidirectionally with intact E2EE framing.
 func TestPeerConnDirectQUIC(t *testing.T) {
@@ -282,7 +328,7 @@ func TestRelayFallback(t *testing.T) {
 	if large < small {
 		small, large = large, small
 	}
-	wantRoom := tr.RoomID + "#data-" + small + "-" + large
+	wantRoom := tr.RoomID + "#data-" + small + "-" + large + "-0"
 	if dialedRoom != wantRoom {
 		t.Fatalf("relay room = %q, want %q", dialedRoom, wantRoom)
 	}

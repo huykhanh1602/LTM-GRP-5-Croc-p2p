@@ -73,7 +73,10 @@ func (m *Manager) Download(ctx context.Context, meta protocol.FileMeta, sources 
 	if err != nil {
 		return err
 	}
-	if state.readOnly {
+	state.fileMu.RLock()
+	readOnly := state.readOnly
+	state.fileMu.RUnlock()
+	if readOnly {
 		return nil // we are the sharer and already own every chunk
 	}
 
@@ -104,6 +107,8 @@ func (m *Manager) Download(ctx context.Context, meta protocol.FileMeta, sources 
 		})
 	}
 
+	notifier := newHaveNotifier(onHave, workers*8)
+
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -123,7 +128,7 @@ func (m *Manager) Download(ctx context.Context, meta protocol.FileMeta, sources 
 					Index:       t.index,
 					RequesterID: selfID,
 				}
-				if err := runTask(runCtx, state, sched, t, fetch, req, onHave); err != nil {
+				if err := runTask(runCtx, state, sched, t, fetch, req, notifier); err != nil {
 					fail(err)
 					return
 				}
@@ -131,6 +136,7 @@ func (m *Manager) Download(ctx context.Context, meta protocol.FileMeta, sources 
 		}()
 	}
 	wg.Wait()
+	notifier.close()
 
 	if firstErr != nil {
 		return firstErr
@@ -147,10 +153,65 @@ func (m *Manager) Download(ctx context.Context, meta protocol.FileMeta, sources 
 	return nil
 }
 
+// haveEvent carries one onHave notification from a download worker to the
+// notifier goroutine.
+type haveEvent struct {
+	fileID string
+	index  uint32
+}
+
+// haveNotifier moves the onHave callback off the download workers. Workers
+// enqueue without ever blocking; a single background goroutine invokes the
+// callback so a slow (or network-bound) callback cannot stall the swarm.
+type haveNotifier struct {
+	ch chan haveEvent
+	wg sync.WaitGroup
+}
+
+func newHaveNotifier(fn func(string, uint32), capacity int) *haveNotifier {
+	if fn == nil {
+		return nil
+	}
+	if capacity < 64 {
+		capacity = 64
+	}
+	n := &haveNotifier{ch: make(chan haveEvent, capacity)}
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		for ev := range n.ch {
+			fn(ev.fileID, ev.index)
+		}
+	}()
+	return n
+}
+
+// notify hands an event to the notifier without blocking the caller. When the
+// queue is saturated the event is dropped: onHave is only a hint and the next
+// coalesced bitfield publication covers every stored chunk.
+func (n *haveNotifier) notify(fileID string, index uint32) {
+	if n == nil {
+		return
+	}
+	select {
+	case n.ch <- haveEvent{fileID: fileID, index: index}:
+	default:
+	}
+}
+
+// close drains queued notifications and waits for them to be delivered.
+func (n *haveNotifier) close() {
+	if n == nil {
+		return
+	}
+	close(n.ch)
+	n.wg.Wait()
+}
+
 // runTask performs one request. It returns an error only for conditions that
 // must abort the whole download (cancellation, local disk failure); a peer
 // problem is recorded in the scheduler and the chunk is rescheduled.
-func runTask(ctx context.Context, state *fileState, sched *scheduler, t *task, fetch FetchFunc, req protocol.ChunkRequest, onHave func(string, uint32)) error {
+func runTask(ctx context.Context, state *fileState, sched *scheduler, t *task, fetch FetchFunc, req protocol.ChunkRequest, onHave *haveNotifier) error {
 	chunk, err := fetch(ctx, t.peer.info, req)
 	if ctx.Err() != nil {
 		sched.abandon(t)
@@ -174,9 +235,7 @@ func runTask(ctx context.Context, state *fileState, sched *scheduler, t *task, f
 		return err
 	}
 	sched.completed(t)
-	if onHave != nil {
-		onHave(req.FileID, t.index)
-	}
+	onHave.notify(req.FileID, t.index)
 	return nil
 }
 

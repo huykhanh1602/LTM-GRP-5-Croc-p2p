@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -190,7 +191,7 @@ func TestGetPeerConnRelayFallbackBetweenTransports(t *testing.T) {
 		t.Fatal("B->A reply integrity check failed")
 	}
 
-	wantRoom := "relay-int#data-peer-a-peer-b"
+	wantRoom := "relay-int#data-peer-a-peer-b-0"
 	dialed := relay.dialed()
 	found := false
 	for _, room := range dialed {
@@ -201,5 +202,118 @@ func TestGetPeerConnRelayFallbackBetweenTransports(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("relay dialed rooms = %v; want %q", dialed, wantRoom)
+	}
+}
+
+// TestMultiLaneRelay verifies that lanes 0..StreamsPerPeer-1 each pair their
+// own distinct croc relay data room "<room>#data-...-<lane>" and carry data.
+func TestMultiLaneRelay(t *testing.T) {
+	key := newRoomKey(t)
+	relay := newPairRelay()
+
+	newTr := func(id string) *Transport {
+		tr := New()
+		tr.Security = newTestSecurity(t, key)
+		tr.SelfID = id
+		tr.RoomID = "relay-lanes"
+		tr.ListenAddr = "127.0.0.1:0"
+		tr.LANTimeout = 50 * time.Millisecond
+		tr.HolePunchTimeout = 150 * time.Millisecond
+		tr.RelayAddr = "fake-relay:9009"
+		tr.RelayDial = relay.dial
+		tr.SelfInfo = protocol.PeerInfo{ID: id}
+		return tr
+	}
+
+	a := newTr("peer-a")
+	defer func() { _ = a.Close() }()
+	b := newTr("peer-b")
+	defer func() { _ = b.Close() }()
+
+	a.SendControl = func(_ context.Context, peerID string, msg protocol.ControlMessage) error {
+		if peerID == b.SelfID {
+			b.HandleControl(msg)
+		}
+		return nil
+	}
+	b.SendControl = func(_ context.Context, peerID string, msg protocol.ControlMessage) error {
+		if peerID == a.SelfID {
+			a.HandleControl(msg)
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for lane := 0; lane < protocol.StreamsPerPeer; lane++ {
+		lane := lane
+		t.Run(fmt.Sprintf("lane-%d", lane), func(t *testing.T) {
+			type acceptResult struct {
+				conn protocol.PeerConn
+				err  error
+			}
+			accepted := make(chan acceptResult, 1)
+			go func() {
+				conn, err := b.AcceptPeerConn(ctx)
+				accepted <- acceptResult{conn: conn, err: err}
+			}()
+
+			peerB := protocol.PeerInfo{
+				ID:        "peer-b",
+				LocalAddr: "127.0.0.1:1",
+				Addr:      "127.0.0.1:2",
+			}
+			aConn, err := a.GetPeerConnLane(ctx, peerB, lane)
+			if err != nil {
+				t.Fatalf("GetPeerConnLane(lane=%d): %v", lane, err)
+			}
+			defer func() { _ = aConn.Close() }()
+			if !aConn.Relayed() {
+				t.Fatalf("lane %d: expected relayed connection", lane)
+			}
+
+			res := <-accepted
+			if res.err != nil {
+				t.Fatalf("lane %d: AcceptPeerConn: %v", lane, res.err)
+			}
+			bConn := res.conn
+			defer func() { _ = bConn.Close() }()
+			if !bConn.Relayed() {
+				t.Fatalf("lane %d: expected B accepted connection to be relayed", lane)
+			}
+
+			msg := []byte(fmt.Sprintf("lane-%d-payload", lane))
+			writeErr := make(chan error, 1)
+			go func() {
+				_, werr := aConn.Write(msg)
+				writeErr <- werr
+			}()
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(bConn, got); err != nil {
+				t.Fatalf("lane %d: B read: %v", lane, err)
+			}
+			if err := <-writeErr; err != nil {
+				t.Fatalf("lane %d: A write: %v", lane, err)
+			}
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("lane %d: payload mismatch: got %q want %q", lane, got, msg)
+			}
+		})
+	}
+
+	dialed := relay.dialed()
+	for lane := 0; lane < protocol.StreamsPerPeer; lane++ {
+		want := fmt.Sprintf("relay-lanes#data-peer-a-peer-b-%d", lane)
+		found := false
+		for _, room := range dialed {
+			if room == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("relay dialed rooms = %v; missing lane room %q", dialed, want)
+		}
 	}
 }
