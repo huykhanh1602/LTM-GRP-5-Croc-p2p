@@ -5,15 +5,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 )
 
 // lobbyRoomID is the relay room a coordinator keeps open so newcomers can find
-// it. Pair rooms follow Khanh's rule roomID#idA-idB; the waiting room is the
-// special "#lobby" channel.
-//
-// TODO(member-3): confirm the suffix and the "coordinator keeps one lobby open"
-// rule with Khanh; signaler_relay.go will map this name onto a real relay room.
+// it. Pair rooms follow roomID#idA-idB; the waiting room is the special
+// "#lobby" channel mapped onto a real relay room by signaler_relay.go.
 func lobbyRoomID(roomID string) string {
 	return roomID + "#lobby"
 }
@@ -55,6 +53,11 @@ func (m *Manager) handleMessage(msg protocol.ControlMessage) {
 		m.handleElection(msg)
 	case protocol.MsgLeave:
 		m.handleLeave(msg)
+	case protocol.MsgPunchSyn, protocol.MsgRelayDataReady:
+		// Data-plane coordination signals arrive on the encrypted pair channel.
+		// Forward them to subscribers (the p2p Node) so the transport can react.
+		logging.Infof("control: recv %s from %s", msg.Type, msg.SenderID)
+		m.publish(msg)
 	}
 }
 
@@ -283,6 +286,7 @@ func (m *Manager) handleJoin(msg protocol.ControlMessage) {
 	m.mu.Unlock()
 
 	m.publishPeerEvents(PeerEvent{Type: PeerEventJoined, Peer: peer})
+	logging.Infof("control: JOIN accepted for peer=%s name=%q", peer.ID, peer.Name)
 
 	// Reply while the newcomer is still standing in the waiting room.
 	if err := m.signaler.SendRoom(context.Background(), lobby, m.rosterMessage("join accepted")); err != nil {
@@ -298,6 +302,8 @@ func (m *Manager) handlePeerList(msg protocol.ControlMessage) {
 	if msg.Term == 0 {
 		return
 	}
+	logging.Infof("control: recv PEER_LIST from %s (term=%d seq=%d peers=%d files=%d)",
+		msg.SenderID, msg.Term, msg.Seq, len(msg.Peers), len(msg.Files))
 
 	m.mu.Lock()
 	stale := m.roomID == "" ||
@@ -407,6 +413,8 @@ func (m *Manager) rosterMessage(_ string) protocol.ControlMessage {
 	files := m.snapshotFilesLocked()
 	m.mu.Unlock()
 
+	logging.Infof("control: build PEER_LIST room=%q sender=%s term=%d seq=%d peers=%d files=%d",
+		roomID, selfID, term, seq, len(peers), len(files))
 	msg := protocol.NewControlMessage(protocol.MsgPeerList, roomID, selfID)
 	msg.Term = term
 	msg.Seq = seq

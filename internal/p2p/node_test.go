@@ -1,11 +1,7 @@
 package p2p
 
 import (
-	"bytes"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/huykhanh1602/croc-p2p/internal/room"
@@ -52,51 +48,6 @@ func TestAddrRegistryNilSafe(t *testing.T) {
 	r.Set("peer", "1.2.3.4:5")
 	if got := r.Get("peer"); got != "" {
 		t.Fatalf("nil registry Get = %q; want empty", got)
-	}
-}
-
-func TestWriteReadFrameRoundTrip(t *testing.T) {
-	var buf bytes.Buffer
-	want := chunkRequest{FileID: "file-1", Index: 7, RequesterID: "peer-x"}
-	if err := writeFrame(&buf, want); err != nil {
-		t.Fatalf("writeFrame: %v", err)
-	}
-
-	var got chunkRequest
-	if err := readFrame(&buf, &got); err != nil {
-		t.Fatalf("readFrame: %v", err)
-	}
-	if got != want {
-		t.Fatalf("round trip = %+v; want %+v", got, want)
-	}
-}
-
-func TestReadFrameRejectsInvalidSize(t *testing.T) {
-	cases := map[string]uint32{
-		"zero":       0,
-		"too-large":  maxChunkFrame + 1,
-	}
-	for name, size := range cases {
-		t.Run(name, func(t *testing.T) {
-			var header [4]byte
-			binary.BigEndian.PutUint32(header[:], size)
-			err := readFrame(bytes.NewReader(header[:]), &chunkRequest{})
-			if !errors.Is(err, protocol.ErrInvalidMessage) {
-				t.Fatalf("readFrame(size=%d) err = %v; want protocol.ErrInvalidMessage", size, err)
-			}
-		})
-	}
-}
-
-func TestReadFrameTruncated(t *testing.T) {
-	// Header announces 8 bytes but the payload is truncated.
-	var buf bytes.Buffer
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], 8)
-	buf.Write(header[:])
-	buf.WriteString("abc")
-	if err := readFrame(&buf, &chunkRequest{}); err == nil {
-		t.Fatal("readFrame on truncated payload = nil; want error")
 	}
 }
 
@@ -221,19 +172,3 @@ func TestNodeCloseIdempotent(t *testing.T) {
 	}
 }
 
-func TestChunkFrameSizeBound(t *testing.T) {
-	// A payload whose JSON exceeds maxChunkFrame must be rejected without
-	// writing a partial frame.
-	huge := chunkResponse{Data: make([]byte, maxChunkFrame+16)}
-	var buf bytes.Buffer
-	err := writeFrame(&buf, huge)
-	if !errors.Is(err, protocol.ErrInvalidMessage) {
-		t.Fatalf("writeFrame(huge) err = %v; want protocol.ErrInvalidMessage", err)
-	}
-	if !strings.Contains(err.Error(), "invalid frame size") {
-		t.Fatalf("writeFrame(huge) err = %q; want 'invalid frame size'", err.Error())
-	}
-	if buf.Len() != 0 {
-		t.Fatalf("writeFrame wrote %d bytes for an oversized frame; want 0", buf.Len())
-	}
-}

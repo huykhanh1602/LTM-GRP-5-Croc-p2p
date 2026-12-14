@@ -6,6 +6,8 @@
 /bin/
 /dist/
 /release/
+/build/
+/frontend/package.json.md5
 *.exe
 *.zip
 *.test
@@ -30,7 +32,10 @@ go.work.sum
 
 # Frontend dependencies / build output / Wails generated bindings
 /frontend/node_modules/
-/frontend/dist/
+# Ignore build output but keep a placeholder so //go:embed all:dist always
+# compiles on a fresh clone (before `npm run build` has been run).
+/frontend/dist/*
+!/frontend/dist/.gitkeep
 /frontend/wailsjs/
 
 # IDE / editors
@@ -50,4 +55,5 @@ desktop.ini
 /tmp/
 *.tmp
 *.log
+/log.txt
 coverage.txt

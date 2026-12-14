@@ -17,9 +17,11 @@ import (
 
 const (
 	// Wire message type tags for framing chunk requests and responses.
-	wireTypeRequest byte = 1
-	wireTypeData    byte = 2
-	wireTypeError   byte = 3
+	// Exported so higher layers (internal/p2p) can drive the same wire protocol
+	// instead of re-implementing framing.
+	WireTypeRequest byte = 1
+	WireTypeData    byte = 2
+	WireTypeError   byte = 3
 
 	// maxWireFrame caps a single wire frame (16 MiB) to guard against unbounded
 	// memory allocation on malformed or malicious inputs.
@@ -35,7 +37,7 @@ func WriteChunkRequest(w io.Writer, req protocol.ChunkRequest) error {
 	if err != nil {
 		return fmt.Errorf("chunker wire: marshal request: %w", err)
 	}
-	return writeFrame(w, wireTypeRequest, payload)
+	return writeFrame(w, WireTypeRequest, payload)
 }
 
 // WriteChunkData serializes and writes a ChunkData frame to w.
@@ -44,12 +46,12 @@ func WriteChunkData(w io.Writer, data protocol.ChunkData) error {
 	if err != nil {
 		return fmt.Errorf("chunker wire: marshal data: %w", err)
 	}
-	return writeFrame(w, wireTypeData, payload)
+	return writeFrame(w, WireTypeData, payload)
 }
 
 // WriteChunkError serializes and writes an error message frame to w.
 func WriteChunkError(w io.Writer, errMsg string) error {
-	return writeFrame(w, wireTypeError, []byte(errMsg))
+	return writeFrame(w, WireTypeError, []byte(errMsg))
 }
 
 // ReadChunkMessage reads a single framed chunk message from r.
@@ -111,7 +113,7 @@ func ServePeer(ctx context.Context, conn io.ReadWriteCloser, m *Manager) error {
 			return err
 		}
 
-		if msgType != wireTypeRequest {
+		if msgType != WireTypeRequest {
 			_ = WriteChunkError(conn, "unexpected message type; expected chunk request")
 			continue
 		}
@@ -180,13 +182,13 @@ func NewTransportFetcher(tp protocol.TransportProvider, roomID, selfID string) F
 		}
 
 		switch msgType {
-		case wireTypeData:
+		case WireTypeData:
 			var resp protocol.ChunkData
 			if err := json.Unmarshal(payload, &resp); err != nil {
 				return protocol.ChunkData{}, fmt.Errorf("chunker: decode chunk data from %s: %w", source.ID, err)
 			}
 			return resp, nil
-		case wireTypeError:
+		case WireTypeError:
 			errStr := string(payload)
 			if strings.Contains(errStr, protocol.ErrChunkUnavailable.Error()) {
 				return protocol.ChunkData{}, protocol.ErrChunkUnavailable

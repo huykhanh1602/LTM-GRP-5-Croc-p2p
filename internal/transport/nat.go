@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
 	"github.com/pion/stun"
 	"github.com/quic-go/quic-go"
@@ -53,6 +54,13 @@ const (
 	defaultLANTimeout       = 500 * time.Millisecond
 	defaultHolePunchTimeout = 4 * time.Second
 	defaultPunchInterval    = 100 * time.Millisecond
+
+	// relayPreferenceTTL remembers a peer that recently needed the relay
+	// fallback so subsequent chunk requests skip the slow direct attempts.
+	relayPreferenceTTL = 30 * time.Second
+
+	// controlSignalTimeout bounds a best-effort control-plane signal send.
+	controlSignalTimeout = 8 * time.Second
 
 	// defaultRelayPassword matches the croc public relay passphrase.
 	defaultRelayPassword = "pass123"
@@ -84,6 +92,13 @@ type Transport struct {
 	// ListenAddr forces the UDP bind address (empty means 0.0.0.0:0).
 	ListenAddr string
 
+	// SendControl delivers a control-plane signal to a single peer. It is
+	// injected by the p2p Node; when nil, signaling is skipped (local tests).
+	SendControl func(ctx context.Context, peerID string, msg protocol.ControlMessage) error
+	// SelfInfo is this peer's advertised identity and addresses, embedded in
+	// PUNCH_SYN signals so the remote side knows where to send its probes.
+	SelfInfo protocol.PeerInfo
+
 	// Tuning knobs; zero values select the defaults.
 	LANTimeout       time.Duration
 	HolePunchTimeout time.Duration
@@ -102,6 +117,18 @@ type Transport struct {
 	listener      *quic.Listener
 	clientTLSConf *tls.Config
 	serverTLSConf *tls.Config
+
+	acceptOnce   sync.Once
+	acceptCh     chan protocol.PeerConn
+	closedCh     chan struct{}
+	closeChOnce  sync.Once
+	acceptCtx    context.Context
+	acceptCancel context.CancelFunc
+	wg           sync.WaitGroup
+
+	relayLockMu    sync.Mutex
+	relaySlots     map[string]chan struct{}
+	relayPreferred map[string]time.Time
 }
 
 // Endpoints is the result of a discovery pass.
@@ -116,11 +143,16 @@ type Endpoints struct {
 
 // New returns a transport with STUN discovery and a QUIC config ready to use.
 func New() *Transport {
+	acceptCtx, acceptCancel := context.WithCancel(context.Background())
 	return &Transport{
-		Discovery: NewNATDiscovery(),
-		RelayAddr: protocol.DefaultRelay,
-		quicConf:  defaultQUICConfig(),
-		natType:   protocol.NATUnknown,
+		Discovery:    NewNATDiscovery(),
+		RelayAddr:    protocol.DefaultRelay,
+		quicConf:     defaultQUICConfig(),
+		natType:      protocol.NATUnknown,
+		acceptCh:     make(chan protocol.PeerConn, 32),
+		closedCh:     make(chan struct{}),
+		acceptCtx:    acceptCtx,
+		acceptCancel: acceptCancel,
 	}
 }
 
@@ -694,21 +726,37 @@ func (t *Transport) GetPeerConn(ctx context.Context, peer protocol.PeerInfo) (pr
 		return nil, err
 	}
 
+	// Fast path: a recent relay fallback means direct attempts are unlikely to
+	// work, so skip them (saves seconds per chunk on hard NATs).
+	if t.relayPreferredFor(peer.ID) {
+		logging.Infof("transport: %s -> %s: relay preferred (recent fallback), using relay", t.SelfID, peer.ID)
+		return t.dialRelayPeer(ctx, peer)
+	}
+
 	// Step 1: LAN priority with a short timeout.
 	if peer.LocalAddr != "" {
 		if conn, err := t.dialDirect(ctx, peer.LocalAddr, t.lanTimeout(), false); err == nil {
+			logging.Infof("transport: %s -> %s: direct QUIC (LAN %s) succeeded", t.SelfID, peer.ID, peer.LocalAddr)
 			return t.openStream(ctx, conn, peer.ID)
+		} else {
+			logging.Warnf("transport: %s -> %s: LAN direct (%s) failed: %v", t.SelfID, peer.ID, peer.LocalAddr, err)
 		}
 	}
 
-	// Step 2: STUN-assisted simultaneous UDP hole punching.
+	// Step 2: STUN-assisted simultaneous UDP hole punching. Signal the remote
+	// peer so it fires probes towards our public mapping at the same time.
 	if peer.Addr != "" {
+		t.sendPunchSyn(peer)
 		if conn, err := t.dialDirect(ctx, peer.Addr, t.holePunchTimeout(), true); err == nil {
+			logging.Infof("transport: %s -> %s: STUN hole punching (%s) succeeded", t.SelfID, peer.ID, peer.Addr)
 			return t.openStream(ctx, conn, peer.ID)
+		} else {
+			logging.Warnf("transport: %s -> %s: STUN hole punching (%s) failed: %v", t.SelfID, peer.ID, peer.Addr, err)
 		}
 	}
 
 	// Step 3: relay fallback.
+	logging.Infof("transport: %s -> %s: falling back to croc relay", t.SelfID, peer.ID)
 	return t.dialRelayPeer(ctx, peer)
 }
 
@@ -839,33 +887,101 @@ func (t *Transport) DialPeer(ctx context.Context, peer protocol.PeerInfo) (io.Re
 	return t.GetPeerConn(ctx, peer)
 }
 
-// AcceptPeerConn waits for an inbound QUIC connection and stream.
+// AcceptPeerConn waits for an inbound data channel, either a direct QUIC stream
+// (accepted by the background pump) or a relay tunnel triggered by a
+// RELAY_DATA_READY signal.
 func (t *Transport) AcceptPeerConn(ctx context.Context) (protocol.PeerConn, error) {
-	listener, err := t.listenerRef()
-	if err != nil {
+	if err := t.Listen(); err != nil {
 		return nil, err
 	}
-	conn, err := listener.Accept(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("transport: accept quic connection: %w", err)
+	t.startAcceptPump()
+	select {
+	case pc := <-t.acceptCh:
+		return pc, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.closedCh:
+		return nil, net.ErrClosed
 	}
-	stream, err := conn.AcceptStream(ctx)
+}
+
+func (t *Transport) isClosed() bool {
+	t.setupMu.Lock()
+	defer t.setupMu.Unlock()
+	return t.closed
+}
+
+func (t *Transport) pushAccept(pc protocol.PeerConn) {
+	select {
+	case t.acceptCh <- pc:
+	case <-t.closedCh:
+		_ = pc.Close()
+	}
+}
+
+func (t *Transport) startAcceptPump() {
+	t.acceptOnce.Do(func() {
+		t.wg.Add(1)
+		go t.acceptPump()
+	})
+}
+
+// acceptPump accepts direct QUIC connections in the background and funnels
+// their encrypted streams into acceptCh, so AcceptPeerConn can also return
+// relay tunnels that were not produced by the QUIC listener.
+func (t *Transport) acceptPump() {
+	defer t.wg.Done()
+	for {
+		listener, err := t.listenerRef()
+		if err != nil {
+			if t.isClosed() {
+				return
+			}
+			select {
+			case <-t.acceptCtx.Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
+		conn, err := listener.Accept(t.acceptCtx)
+		if err != nil {
+			if t.isClosed() || t.acceptCtx.Err() != nil {
+				return
+			}
+			continue
+		}
+		t.wg.Add(1)
+		go func(c *quic.Conn) {
+			defer t.wg.Done()
+			t.acceptQUICConn(c)
+		}(conn)
+	}
+}
+
+func (t *Transport) acceptQUICConn(conn *quic.Conn) {
+	sctx, cancel := context.WithTimeout(t.acceptCtx, 30*time.Second)
+	defer cancel()
+	stream, err := conn.AcceptStream(sctx)
 	if err != nil {
 		_ = conn.CloseWithError(0, "accept stream failed")
-		return nil, fmt.Errorf("transport: accept quic stream: %w", err)
+		return
 	}
+	// Bound the hello read, then clear the deadline for the long-lived stream.
+	_ = stream.SetReadDeadline(time.Now().Add(30 * time.Second))
 	peerID, err := readHello(stream)
 	if err != nil {
 		_ = conn.CloseWithError(0, "hello failed")
-		return nil, fmt.Errorf("transport: read peer hello: %w", err)
+		return
 	}
+	_ = stream.SetReadDeadline(time.Time{})
 	remote := conn.RemoteAddr()
 	if peerID == "" {
 		peerID = remote.String()
 	}
-	return t.wrapStream(stream, peerID, remote, false, func() error {
+	t.pushAccept(t.wrapStream(stream, peerID, remote, false, func() error {
 		return conn.CloseWithError(0, "closed")
-	}), nil
+	}))
 }
 
 // AcceptPeer waits for an inbound direct connection.
@@ -889,26 +1005,232 @@ func (t *Transport) AcceptPeer(ctx context.Context) (io.ReadWriteCloser, protoco
 // ---------------------------------------------------------------------------
 
 func (t *Transport) dialRelayPeer(ctx context.Context, peer protocol.PeerInfo) (protocol.PeerConn, error) {
+	// Serialize relay usage per peer: the croc relay holds only two endpoints
+	// per room, so concurrent chunk requests to the same peer must queue.
+	slot, err := t.acquireRelaySlot(ctx, peer.ID)
+	if err != nil {
+		return nil, fmt.Errorf("transport: relay fallback to %s: acquire slot: %w", peer.ID, err)
+	}
+	release := wrapRelease(slot)
+
 	relay := t.RelayAddr
 	if relay == "" {
 		relay = protocol.DefaultRelay
 	}
 	room := relayRoomName(t.RoomID, t.SelfID, peer.ID)
 
-	dial := t.RelayDial
-	var (
-		rw  io.ReadWriteCloser
-		err error
-	)
-	if dial != nil {
-		rw, err = dial(ctx, relay, room)
+	// Tell the remote peer to join the exact same data room so both ends of
+	// the 2-peer croc tunnel are present (without this the relay room holds
+	// only us and no Data Plane connection is ever established).
+	t.sendRelayReady(peer.ID)
+
+	var rw io.ReadWriteCloser
+	if t.RelayDial != nil {
+		rw, err = t.RelayDial(ctx, relay, room)
 	} else {
 		rw, err = defaultRelayDial(ctx, relay, room)
 	}
 	if err != nil {
+		release()
+		logging.Errorf("transport: %s -> %s: relay dial room=%q failed: %v", t.SelfID, peer.ID, room, err)
 		return nil, fmt.Errorf("transport: relay fallback to %s failed: %w", peer.ID, err)
 	}
-	return t.wrapStream(rw, peer.ID, relayNetAddr(relay), true, nil), nil
+	logging.Infof("transport: %s -> %s: relay data tunnel up on room=%q", t.SelfID, peer.ID, room)
+	t.markRelayPreferred(peer.ID)
+	return t.wrapStream(rw, peer.ID, relayNetAddr(relay), true, func() error {
+		release()
+		return nil
+	}), nil
+}
+
+// HandleControl reacts to data-plane coordination signals delivered by the p2p
+// Node on the encrypted pair channel.
+func (t *Transport) HandleControl(msg protocol.ControlMessage) {
+	switch msg.Type {
+	case protocol.MsgPunchSyn:
+		t.handlePunchSyn(msg)
+	case protocol.MsgRelayDataReady:
+		t.handleRelayDataReady(msg)
+	}
+}
+
+// handlePunchSyn fires UDP probes towards the initiator's public address so its
+// NAT pinhole opens in both directions at the same time as the dial.
+func (t *Transport) handlePunchSyn(msg protocol.ControlMessage) {
+	if msg.Peer == nil || msg.Peer.Addr == "" {
+		return
+	}
+	addr, err := net.ResolveUDPAddr("udp", msg.Peer.Addr)
+	if err != nil {
+		logging.Warnf("transport: %s: PUNCH_SYN from %s has invalid addr %q: %v",
+			t.SelfID, msg.SenderID, msg.Peer.Addr, err)
+		return
+	}
+	logging.Infof("transport: %s: PUNCH_SYN from %s, sending simultaneous UDP probes to %s",
+		t.SelfID, msg.SenderID, addr)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), t.holePunchTimeout())
+		defer cancel()
+		stop := make(chan struct{})
+		defer close(stop)
+		t.sendPunchProbes(ctx, addr, stop)
+	}()
+}
+
+// handleRelayDataReady dials the relay data room as the accepting side and
+// pushes the resulting PeerConn into the accept queue for serveChunk.
+func (t *Transport) handleRelayDataReady(msg protocol.ControlMessage) {
+	peerID := msg.SenderID
+	if peerID == "" {
+		return
+	}
+	logging.Infof("transport: %s: RELAY_DATA_READY from %s, joining relay data room", t.SelfID, peerID)
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		conn, err := t.acceptRelayPeer(peerID)
+		if err != nil {
+			logging.Errorf("transport: %s: relay data room join for %s failed: %v", t.SelfID, peerID, err)
+			return
+		}
+		t.pushAccept(conn)
+	}()
+}
+
+// acceptRelayPeer dials the deterministic relay data room and wraps the tunnel
+// in E2EE. The per-peer slot serializes relay usage so the 2-peer croc room sees
+// exactly one connection per peer pair at any time.
+func (t *Transport) acceptRelayPeer(peerID string) (protocol.PeerConn, error) {
+	slot, err := t.acquireRelaySlot(t.acceptCtx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	release := wrapRelease(slot)
+
+	relay := t.RelayAddr
+	if relay == "" {
+		relay = protocol.DefaultRelay
+	}
+	room := relayRoomName(t.RoomID, t.SelfID, peerID)
+
+	dialCtx, cancel := context.WithTimeout(t.acceptCtx, 30*time.Second)
+	defer cancel()
+
+	var rw io.ReadWriteCloser
+	if t.RelayDial != nil {
+		rw, err = t.RelayDial(dialCtx, relay, room)
+	} else {
+		rw, err = defaultRelayDial(dialCtx, relay, room)
+	}
+	if err != nil {
+		release()
+		return nil, fmt.Errorf("transport: accept relay data room %q: %w", room, err)
+	}
+	logging.Infof("transport: %s: accepted relay data tunnel from %s on room=%q", t.SelfID, peerID, room)
+	return t.wrapStream(rw, peerID, relayNetAddr(relay), true, func() error {
+		release()
+		return nil
+	}), nil
+}
+
+// signalPeer sends a best-effort control-plane message to peerID. It never
+// blocks the caller: the send runs on its own bounded goroutine, so hole
+// punching and relay dialing proceed immediately.
+func (t *Transport) signalPeer(peerID string, msg protocol.ControlMessage) {
+	if t.SendControl == nil || peerID == "" {
+		return
+	}
+	self := t.SelfInfo
+	if self.ID == "" {
+		self.ID = t.SelfID
+	}
+	if msg.Version == "" {
+		msg.Version = protocol.ProtocolVersion
+	}
+	if msg.RoomID == "" {
+		msg.RoomID = t.RoomID
+	}
+	if msg.SenderID == "" {
+		msg.SenderID = t.SelfID
+	}
+	msg.Peer = &self
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), controlSignalTimeout)
+		defer cancel()
+		if err := t.SendControl(ctx, peerID, msg); err != nil {
+			logging.Warnf("transport: %s: send %s to %s failed: %v", t.SelfID, msg.Type, peerID, err)
+			return
+		}
+		logging.Infof("transport: %s: sent %s to %s", t.SelfID, msg.Type, peerID)
+	}()
+}
+
+func (t *Transport) sendPunchSyn(peer protocol.PeerInfo) {
+	if peer.ID == "" || peer.Addr == "" {
+		return
+	}
+	msg := protocol.NewControlMessage(protocol.MsgPunchSyn, t.RoomID, t.SelfID)
+	t.signalPeer(peer.ID, *msg)
+}
+
+func (t *Transport) sendRelayReady(peerID string) {
+	msg := protocol.NewControlMessage(protocol.MsgRelayDataReady, t.RoomID, t.SelfID)
+	t.signalPeer(peerID, *msg)
+}
+
+func (t *Transport) relaySlotFor(peerID string) chan struct{} {
+	t.relayLockMu.Lock()
+	defer t.relayLockMu.Unlock()
+	if t.relaySlots == nil {
+		t.relaySlots = make(map[string]chan struct{})
+	}
+	ch, ok := t.relaySlots[peerID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		t.relaySlots[peerID] = ch
+	}
+	return ch
+}
+
+func (t *Transport) acquireRelaySlot(ctx context.Context, peerID string) (func(), error) {
+	ch := t.relaySlotFor(peerID)
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.closedCh:
+		return nil, net.ErrClosed
+	}
+}
+
+func wrapRelease(release func()) func() {
+	var once sync.Once
+	return func() { once.Do(release) }
+}
+
+func (t *Transport) markRelayPreferred(peerID string) {
+	t.relayLockMu.Lock()
+	defer t.relayLockMu.Unlock()
+	if t.relayPreferred == nil {
+		t.relayPreferred = make(map[string]time.Time)
+	}
+	t.relayPreferred[peerID] = time.Now()
+}
+
+func (t *Transport) relayPreferredFor(peerID string) bool {
+	t.relayLockMu.Lock()
+	defer t.relayLockMu.Unlock()
+	ts, ok := t.relayPreferred[peerID]
+	if !ok {
+		return false
+	}
+	if time.Since(ts) > relayPreferenceTTL {
+		delete(t.relayPreferred, peerID)
+		return false
+	}
+	return true
 }
 
 // relayRoomName builds the deterministic data-room name shared by both peers,
@@ -952,6 +1274,7 @@ func defaultRelayDial(ctx context.Context, relayAddr, room string) (io.ReadWrite
 	}
 	results := make(chan dialResult, 1)
 	go func() {
+		logging.Infof("relay: data dial room=%q addr=%s", room, relayAddr)
 		conn, _, _, err := tcp.ConnectToTCPServer(relayAddr, defaultRelayPassword, room, timeout)
 		results <- dialResult{conn: conn, err: err}
 	}()
@@ -964,11 +1287,14 @@ func defaultRelayDial(ctx context.Context, relayAddr, room string) (io.ReadWrite
 				res.conn.Close()
 			}
 		}()
+		logging.Warnf("relay: data dial room=%q timed out: %v", room, ctx.Err())
 		return nil, ctx.Err()
 	case res := <-results:
 		if res.err != nil {
+			logging.Errorf("relay: data dial room=%q failed: %v", room, res.err)
 			return nil, res.err
 		}
+		logging.Infof("relay: data dial room=%q connected", room)
 		return &commStream{comm: res.conn}, nil
 	}
 }
@@ -1133,32 +1459,55 @@ func (s *secureStream) Close() error { return s.rw.Close() }
 // Shutdown
 // ---------------------------------------------------------------------------
 
-// Close releases cached sockets and listeners.
+// Close releases cached sockets, listeners and background accept loops.
 func (t *Transport) Close() error {
 	t.setupMu.Lock()
-	defer t.setupMu.Unlock()
-
 	if t.closed {
+		t.setupMu.Unlock()
 		return nil
 	}
 	t.closed = true
+	listener := t.listener
+	t.listener = nil
+	tr := t.quicTransport
+	t.quicTransport = nil
+	pc := t.packetConn
+	t.packetConn = nil
+	t.setupMu.Unlock()
+
+	// Unblock accept loops and signaling goroutines before waiting on them.
+	t.closeChOnce.Do(func() { close(t.closedCh) })
+	if t.acceptCancel != nil {
+		t.acceptCancel()
+	}
 
 	var firstErr error
-	if t.listener != nil {
-		if err := t.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+	if listener != nil {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
 			firstErr = err
 		}
-		t.listener = nil
 	}
-	if t.quicTransport != nil {
-		_ = t.quicTransport.Close()
-		t.quicTransport = nil
+	if tr != nil {
+		_ = tr.Close()
 	}
-	if t.packetConn != nil {
-		_ = t.packetConn.Close()
-		t.packetConn = nil
+	if pc != nil {
+		_ = pc.Close()
 	}
 
+	t.wg.Wait()
+
+	// Drain and release any queued inbound connections.
+	for {
+		select {
+		case pc := <-t.acceptCh:
+			if pc != nil {
+				_ = pc.Close()
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
 	t.mu.Lock()
 	t.localAddr = nil
 	t.publicAddr = nil

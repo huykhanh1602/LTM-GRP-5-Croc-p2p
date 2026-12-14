@@ -18,7 +18,6 @@ package p2p
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -29,14 +28,10 @@ import (
 	"time"
 
 	"github.com/huykhanh1602/croc-p2p/internal/chunker"
+	"github.com/huykhanh1602/croc-p2p/internal/logging"
 	"github.com/huykhanh1602/croc-p2p/internal/room"
 	"github.com/huykhanh1602/croc-p2p/internal/transport"
 	"github.com/huykhanh1602/croc-p2p/pkg/protocol"
-)
-
-const (
-	// maxChunkFrame bounds one framed chunk message (64 MiB).
-	maxChunkFrame = 64 << 20
 )
 
 // AddrRegistry maps peer IDs to reachable data-plane addresses. It lets peers in
@@ -108,7 +103,9 @@ type Node struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	unsubscribe func()
+	unsubscribe      func()
+	unsubscribeFiles func()
+	unsubscribePeers func()
 
 	closeOnce sync.Once
 	closeErr  error
@@ -133,7 +130,7 @@ func NewNode(cfg Config) *Node {
 	if cfg.Signaler != nil {
 		mgr = room.NewWithSignaler(cfg.Signaler)
 	} else {
-		mgr = room.NewWithRelayDialer(cfg.RelayAddr, transport.NewCrocRelayDialer())
+		mgr = room.NewWithRelayDialer(cfg.RelayAddr, room.NewCrocRelayDialer())
 	}
 	if cfg.HeartbeatInterval > 0 || cfg.PeerTimeout > 0 {
 		mgr.SetLiveness(cfg.HeartbeatInterval, cfg.PeerTimeout)
@@ -170,39 +167,50 @@ func NewNode(cfg Config) *Node {
 
 // Create creates a room and becomes its first coordinator.
 func (n *Node) Create(ctx context.Context, roomID, secret string) (protocol.PeerInfo, error) {
+	logging.Infof("p2p: create room=%q relay=%q", roomID, n.relayAddr)
 	if err := n.prepareTransport(ctx, roomID); err != nil {
+		logging.Errorf("p2p: create room=%q prepare transport failed: %v", roomID, err)
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, err
 	}
 	peer, err := n.room.CreateRoom(ctx, roomID, secret)
 	if err != nil {
+		logging.Errorf("p2p: create room=%q failed: %v", roomID, err)
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, err
 	}
 	n.roomID, n.selfID = roomID, peer.ID
 	if err := n.attachPlane(peer); err != nil {
+		logging.Errorf("p2p: create room=%q attach data plane failed: %v", roomID, err)
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, err
 	}
+	logging.Infof("p2p: room=%q created, self=%s name=%q fingerprint=%s", roomID, peer.ID, peer.Name, n.SecurityFingerprint())
 	return peer, nil
 }
 
 // Join joins an existing room via the PAKE handshake.
 func (n *Node) Join(ctx context.Context, roomID, secret string) (protocol.PeerInfo, []protocol.PeerInfo, error) {
+	logging.Infof("p2p: join room=%q relay=%q", roomID, n.relayAddr)
 	if err := n.prepareTransport(ctx, roomID); err != nil {
+		logging.Errorf("p2p: join room=%q prepare transport failed: %v", roomID, err)
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, nil, err
 	}
 	peer, roster, err := n.room.JoinRoom(ctx, roomID, secret)
 	if err != nil {
+		logging.Errorf("p2p: join room=%q failed: %v", roomID, err)
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, nil, err
 	}
 	n.roomID, n.selfID = roomID, peer.ID
 	if err := n.attachPlane(peer); err != nil {
+		logging.Errorf("p2p: join room=%q attach data plane failed: %v", roomID, err)
 		_ = n.room.Close()
 		return protocol.PeerInfo{}, nil, err
 	}
+	logging.Infof("p2p: room=%q joined, self=%s name=%q peers=%d fingerprint=%s",
+		roomID, peer.ID, peer.Name, len(roster), n.SecurityFingerprint())
 	return peer, roster, nil
 }
 
@@ -243,6 +251,7 @@ func (n *Node) prepareTransport(ctx context.Context, roomID string) error {
 			nat = protocol.NATUnknown
 		}
 	}
+	logging.Infof("p2p: transport ready local=%q public=%q nat=%s relay=%q", local, public, nat, n.relayAddr)
 	n.room.SetSelfAddress(local, public, nat)
 	return nil
 }
@@ -261,14 +270,31 @@ func (n *Node) attachPlane(peer protocol.PeerInfo) error {
 	}
 	tr.SelfID = peer.ID
 	tr.Security = provider
+	tr.SelfInfo = peer
+	tr.SendControl = func(ctx context.Context, peerID string, msg protocol.ControlMessage) error {
+		return n.room.SendControl(ctx, peerID, msg)
+	}
 	if addr := tr.LocalAddr(); addr != nil {
 		n.addrs.Set(peer.ID, addr.String())
 	}
+	logging.Infof("p2p: %s: data plane attached (addr=%v, security=%s)", peer.ID, tr.LocalAddr(), provider.Fingerprint())
 
 	n.chunks.SetIdentity(n.roomID, peer.ID)
 	n.chunks.SetFetcher(n.fetchChunk)
 	n.chunks.SetOnHave(n.onHave)
 	n.unsubscribe = n.room.Subscribe(n.onControl)
+	// SubscribeFiles replays the room's existing file catalog and streams new
+	// announcements into the node's file table.
+	n.unsubscribeFiles = n.room.SubscribeFiles(func(meta protocol.FileMeta) {
+		n.storeFile(meta)
+		if meta.OwnerID != "" {
+			n.markHolder(meta.ID, meta.OwnerID)
+		}
+	})
+	// SubscribePeers surfaces membership transitions (joined/left/offline).
+	n.unsubscribePeers = n.room.SubscribePeers(func(ev room.PeerEvent) {
+		logging.Infof("p2p: %s: peer event %s id=%s status=%s", n.selfID, ev.Type, ev.Peer.ID, ev.Peer.Status)
+	})
 
 	n.wg.Add(1)
 	go func() {
@@ -278,14 +304,16 @@ func (n *Node) attachPlane(peer protocol.PeerInfo) error {
 	return nil
 }
 
-// onControl records swarm metadata from the control plane.
+// onControl records swarm metadata from the control plane and forwards
+// data-plane coordination signals to the transport.
 func (n *Node) onControl(msg protocol.ControlMessage) {
 	switch msg.Type {
 	case protocol.MsgFileAnnounce:
 		if msg.File == nil {
 			return
 		}
-		n.storeFile(*msg.File)
+		// The catalog itself is filled by the SubscribeFiles handler; here we
+		// only attribute the holder to the peer that announced it.
 		n.markHolder(msg.File.ID, msg.SenderID)
 	case protocol.MsgBitfieldUpdate:
 		if msg.Bitfield == nil {
@@ -293,6 +321,11 @@ func (n *Node) onControl(msg protocol.ControlMessage) {
 		}
 		n.markHolder(msg.Bitfield.FileID, msg.Bitfield.PeerID)
 		_ = n.chunks.SetPeerBitfield(msg.Bitfield.FileID, msg.Bitfield.PeerID, msg.Bitfield.Bitfield)
+	case protocol.MsgPunchSyn, protocol.MsgRelayDataReady:
+		logging.Infof("p2p: %s: control signal %s from %s", n.selfID, msg.Type, msg.SenderID)
+		if n.transport != nil {
+			n.transport.HandleControl(msg)
+		}
 	}
 }
 
@@ -512,21 +545,8 @@ func (n *Node) countServe(peerID string) {
 // Encrypted chunk transfer
 // ---------------------------------------------------------------------------
 
-// chunkRequest asks a peer for one chunk.
-type chunkRequest struct {
-	FileID      string `json:"file_id"`
-	Index       uint32 `json:"index"`
-	RequesterID string `json:"requester_id,omitempty"`
-}
-
-// chunkResponse carries one chunk or an error string.
-type chunkResponse struct {
-	Data   []byte `json:"data,omitempty"`
-	SHA256 string `json:"sha256,omitempty"`
-	Error  string `json:"error,omitempty"`
-}
-
-// fetchChunk implements chunker.FetchFunc over an encrypted PeerConn.
+// fetchChunk implements chunker.FetchFunc over an encrypted PeerConn using the
+// shared chunker wire protocol (4-byte length + 1-byte type + JSON payload).
 func (n *Node) fetchChunk(ctx context.Context, source protocol.PeerInfo, req protocol.ChunkRequest) (protocol.ChunkData, error) {
 	peer := source
 	if peer.LocalAddr == "" {
@@ -538,30 +558,45 @@ func (n *Node) fetchChunk(ctx context.Context, source protocol.PeerInfo, req pro
 
 	conn, err := n.transport.GetPeerConn(ctx, peer)
 	if err != nil {
+		logging.Errorf("p2p: %s: GetPeerConn(%s) for chunk %s#%d failed: %v", n.selfID, source.ID, req.FileID, req.Index, err)
 		return protocol.ChunkData{}, err
 	}
 	defer conn.Close()
+	logging.Infof("p2p: %s: chunk %s#%d requesting from %s (relayed=%v addr=%v)",
+		n.selfID, req.FileID, req.Index, source.ID, conn.Relayed(), conn.Addr())
 
-	if err := writeFrame(conn, chunkRequest{FileID: req.FileID, Index: req.Index, RequesterID: req.RequesterID}); err != nil {
+	if req.RoomID == "" {
+		req.RoomID = n.roomID
+	}
+	if req.RequesterID == "" {
+		req.RequesterID = n.selfID
+	}
+	if err := chunker.WriteChunkRequest(conn, req); err != nil {
+		logging.Errorf("p2p: %s: send chunk request %s#%d to %s failed: %v", n.selfID, req.FileID, req.Index, source.ID, err)
 		return protocol.ChunkData{}, fmt.Errorf("p2p: send chunk request to %s: %w", source.ID, err)
 	}
 
-	var resp chunkResponse
-	if err := readFrame(conn, &resp); err != nil {
+	msgType, payload, err := chunker.ReadChunkMessage(conn)
+	if err != nil {
+		logging.Errorf("p2p: %s: read chunk response %s#%d from %s failed: %v", n.selfID, req.FileID, req.Index, source.ID, err)
 		return protocol.ChunkData{}, fmt.Errorf("p2p: read chunk response from %s: %w", source.ID, err)
 	}
-	if resp.Error != "" {
-		return protocol.ChunkData{}, fmt.Errorf("p2p: %s: %w", resp.Error, protocol.ErrChunkUnavailable)
+	switch msgType {
+	case chunker.WireTypeData:
+		var resp protocol.ChunkData
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			return protocol.ChunkData{}, fmt.Errorf("p2p: decode chunk data from %s: %w", source.ID, err)
+		}
+		n.countFetch(source.ID)
+		logging.Infof("p2p: %s: chunk %s#%d received from %s (%d bytes)", n.selfID, req.FileID, req.Index, source.ID, len(resp.Data))
+		return resp, nil
+	case chunker.WireTypeError:
+		errStr := string(payload)
+		logging.Warnf("p2p: %s: peer %s reported chunk %s#%d unavailable: %s", n.selfID, source.ID, req.FileID, req.Index, errStr)
+		return protocol.ChunkData{}, fmt.Errorf("p2p: %s: %w", errStr, protocol.ErrChunkUnavailable)
+	default:
+		return protocol.ChunkData{}, fmt.Errorf("p2p: peer %s returned unexpected message type %d: %w", source.ID, msgType, protocol.ErrInvalidMessage)
 	}
-	n.countFetch(source.ID)
-	return protocol.ChunkData{
-		RoomID:   req.RoomID,
-		FileID:   req.FileID,
-		Index:    req.Index,
-		Data:     resp.Data,
-		SHA256:   resp.SHA256,
-		SenderID: source.ID,
-	}, nil
 }
 
 // acceptLoop serves inbound encrypted PeerConns. A single aborted transfer (a
@@ -594,22 +629,52 @@ func (n *Node) acceptLoop() {
 func (n *Node) serveChunk(conn protocol.PeerConn) {
 	defer conn.Close()
 
-	var req chunkRequest
-	if err := readFrame(conn, &req); err != nil {
+	msgType, payload, err := chunker.ReadChunkMessage(conn)
+	if err != nil {
+		logging.Warnf("p2p: %s: reading chunk request from %s (relayed=%v) failed: %v",
+			n.selfID, conn.PeerID(), conn.Relayed(), err)
+		return
+	}
+	if msgType != chunker.WireTypeRequest {
+		logging.Warnf("p2p: %s: unexpected wire message type %d from %s", n.selfID, msgType, conn.PeerID())
+		_ = chunker.WriteChunkError(conn, "unexpected message type; expected chunk request")
+		return
+	}
+	var req protocol.ChunkRequest
+	if err := json.Unmarshal(payload, &req); err != nil {
+		logging.Warnf("p2p: %s: decoding chunk request from %s failed: %v", n.selfID, conn.PeerID(), err)
+		_ = chunker.WriteChunkError(conn, fmt.Sprintf("malformed request: %v", err))
 		return
 	}
 	n.countServe(conn.PeerID())
+	logging.Infof("p2p: %s: serve chunk %s#%d to %s (relayed=%v)",
+		n.selfID, req.FileID, req.Index, conn.PeerID(), conn.Relayed())
 
-	resp := chunkResponse{}
 	data, err := n.chunks.ReadChunk(req.FileID, req.Index)
 	if err != nil {
-		resp.Error = err.Error()
+		logging.Warnf("p2p: %s: ReadChunk %s#%d for %s failed: %v", n.selfID, req.FileID, req.Index, conn.PeerID(), err)
+		if werr := chunker.WriteChunkError(conn, err.Error()); werr != nil {
+			logging.Errorf("p2p: %s: write chunk error %s#%d to %s failed: %v",
+				n.selfID, req.FileID, req.Index, conn.PeerID(), werr)
+		}
 	} else {
 		sum := sha256.Sum256(data)
-		resp.Data = data
-		resp.SHA256 = hex.EncodeToString(sum[:])
+		resp := protocol.ChunkData{
+			RoomID:   req.RoomID,
+			FileID:   req.FileID,
+			Index:    req.Index,
+			Data:     data,
+			SHA256:   hex.EncodeToString(sum[:]),
+			SenderID: n.selfID,
+		}
+		if werr := chunker.WriteChunkData(conn, resp); werr != nil {
+			logging.Errorf("p2p: %s: write chunk data %s#%d to %s failed: %v",
+				n.selfID, req.FileID, req.Index, conn.PeerID(), werr)
+		} else {
+			logging.Infof("p2p: %s: served chunk %s#%d to %s (%d bytes)",
+				n.selfID, req.FileID, req.Index, conn.PeerID(), len(data))
+		}
 	}
-	_ = writeFrame(conn, resp)
 
 	// Wait for the peer to read the response and close its side before tearing
 	// the connection down. Closing immediately (QUIC CloseWithError) would abort
@@ -620,47 +685,18 @@ func (n *Node) serveChunk(conn protocol.PeerConn) {
 	timer.Stop()
 }
 
-// writeFrame writes a length-prefixed JSON frame.
-func writeFrame(w io.Writer, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if len(data) == 0 || len(data) > maxChunkFrame {
-		return fmt.Errorf("p2p: invalid frame size %d: %w", len(data), protocol.ErrInvalidMessage)
-	}
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(data)))
-	if _, err := w.Write(header[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
-}
-
-// readFrame reads a length-prefixed JSON frame.
-func readFrame(r io.Reader, v any) error {
-	var header [4]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return err
-	}
-	size := binary.BigEndian.Uint32(header[:])
-	if size == 0 || size > maxChunkFrame {
-		return fmt.Errorf("p2p: invalid frame size %d: %w", size, protocol.ErrInvalidMessage)
-	}
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return err
-	}
-	return json.Unmarshal(buf, v)
-}
-
 // Close tears the node down. It is safe to call twice.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		n.cancel()
 		if n.unsubscribe != nil {
 			n.unsubscribe()
+		}
+		if n.unsubscribeFiles != nil {
+			n.unsubscribeFiles()
+		}
+		if n.unsubscribePeers != nil {
+			n.unsubscribePeers()
 		}
 		if n.transport != nil {
 			_ = n.transport.Close()
