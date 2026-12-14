@@ -268,6 +268,22 @@ func (n *Node) prepareTransport(ctx context.Context, roomID string) error {
 	}
 	logging.Infof("p2p: transport ready local=%q public=%q nat=%s relay=%q", local, public, nat, n.relayAddr)
 	n.room.SetSelfAddress(local, public, nat)
+
+	// Subscribe control and file handlers before CreateRoom/JoinRoom so late-joiner
+	// sync messages (FILE_ANNOUNCE / BITFIELD_UPDATE) arriving immediately after
+	// PEER_LIST are never missed.
+	if n.unsubscribe == nil {
+		n.unsubscribe = n.room.Subscribe(n.onControl)
+	}
+	if n.unsubscribeFiles == nil {
+		n.unsubscribeFiles = n.room.SubscribeFiles(func(meta protocol.FileMeta) {
+			n.storeFile(meta)
+			if meta.OwnerID != "" {
+				n.markHolder(meta.ID, meta.OwnerID)
+			}
+			_ = n.chunks.RegisterFile(meta)
+		})
+	}
 	return nil
 }
 
@@ -297,18 +313,29 @@ func (n *Node) attachPlane(peer protocol.PeerInfo) error {
 	n.chunks.SetIdentity(n.roomID, peer.ID)
 	n.chunks.SetFetcher(n.fetchChunk)
 	n.chunks.SetOnHave(n.onHave)
-	n.unsubscribe = n.room.Subscribe(n.onControl)
-	// SubscribeFiles replays the room's existing file catalog and streams new
-	// announcements into the node's file table.
-	n.unsubscribeFiles = n.room.SubscribeFiles(func(meta protocol.FileMeta) {
-		n.storeFile(meta)
-		if meta.OwnerID != "" {
-			n.markHolder(meta.ID, meta.OwnerID)
-		}
-	})
-	// SubscribePeers surfaces membership transitions (joined/left/offline).
+	if n.unsubscribe == nil {
+		n.unsubscribe = n.room.Subscribe(n.onControl)
+	}
+	if n.unsubscribeFiles == nil {
+		n.unsubscribeFiles = n.room.SubscribeFiles(func(meta protocol.FileMeta) {
+			n.storeFile(meta)
+			if meta.OwnerID != "" {
+				n.markHolder(meta.ID, meta.OwnerID)
+			}
+			_ = n.chunks.RegisterFile(meta)
+		})
+	}
+	// SubscribePeers surfaces membership transitions (joined/left/offline) and
+	// triggers late-joiner sync so newcomers receive existing files and bitfields.
 	n.unsubscribePeers = n.room.SubscribePeers(func(ev room.PeerEvent) {
 		logging.Infof("p2p: %s: peer event %s id=%s status=%s", n.selfID, ev.Type, ev.Peer.ID, ev.Peer.Status)
+		if ev.Type == room.PeerEventJoined && ev.Peer.ID != "" && ev.Peer.ID != n.selfID {
+			n.wg.Add(1)
+			go func(peerID string) {
+				defer n.wg.Done()
+				n.syncFilesToPeer(peerID)
+			}(ev.Peer.ID)
+		}
 	})
 
 	n.wg.Add(1)
@@ -360,6 +387,55 @@ func (n *Node) onHave(fileID string, _ uint32) {
 	})
 }
 
+// syncFilesToPeer sends FILE_ANNOUNCE and BITFIELD_UPDATE for every file this
+// node currently holds chunks of directly to peerID over the encrypted pair
+// channel, so late joiners discover existing files and all current seeders.
+func (n *Node) syncFilesToPeer(peerID string) {
+	files := n.Files()
+	if len(files) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+	defer cancel()
+
+	for _, meta := range files {
+		if ctx.Err() != nil {
+			return
+		}
+		bits, err := n.chunks.Bitfield(meta.ID)
+		if err != nil {
+			continue
+		}
+		if !n.chunks.HasAnyChunk(meta.ID) && meta.OwnerID != n.selfID {
+			continue
+		}
+
+		cloned := meta
+		if len(meta.ChunkHashes) > 0 {
+			cloned.ChunkHashes = append([]byte(nil), meta.ChunkHashes...)
+		}
+		if len(meta.Bitfield) > 0 {
+			cloned.Bitfield = append([]byte(nil), meta.Bitfield...)
+		}
+
+		announce := protocol.NewControlMessage(protocol.MsgFileAnnounce, n.roomID, n.selfID)
+		announce.File = &cloned
+		if err := n.room.SendControl(ctx, peerID, *announce); err != nil {
+			logging.Warnf("p2p: %s: sync FILE_ANNOUNCE (%s) to %s failed: %v", n.selfID, meta.ID, peerID, err)
+		}
+
+		bfMsg := protocol.NewControlMessage(protocol.MsgBitfieldUpdate, n.roomID, n.selfID)
+		bfMsg.Bitfield = &protocol.BitfieldUpdate{
+			FileID:   meta.ID,
+			PeerID:   n.selfID,
+			Bitfield: bits,
+		}
+		if err := n.room.SendControl(ctx, peerID, *bfMsg); err != nil {
+			logging.Warnf("p2p: %s: sync BITFIELD_UPDATE (%s) to %s failed: %v", n.selfID, meta.ID, peerID, err)
+		}
+	}
+}
+
 // Share hashes a local file, announces it to the swarm and advertises its full
 // bitfield so peers can start downloading immediately.
 func (n *Node) Share(ctx context.Context, path string) (protocol.FileMeta, error) {
@@ -368,6 +444,7 @@ func (n *Node) Share(ctx context.Context, path string) (protocol.FileMeta, error
 		return protocol.FileMeta{}, err
 	}
 	n.storeFile(meta)
+	n.markHolder(meta.ID, n.selfID)
 
 	if err := n.room.AnnounceFile(ctx, meta); err != nil {
 		return meta, err

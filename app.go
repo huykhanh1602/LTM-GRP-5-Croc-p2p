@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/huykhanh1602/croc-p2p/internal/logging"
@@ -170,6 +171,12 @@ type App struct {
 	lastRooms   []RoomState
 
 	stopTicker context.CancelFunc
+	trayStop   func()
+	quitting   atomic.Bool
+
+	hideWindow func(context.Context)
+	showWindow func(context.Context)
+	quitApp    func(context.Context)
 }
 
 // NewApp returns an App ready to be bound to Wails.
@@ -179,8 +186,11 @@ func NewApp() *App {
 	}
 	logging.Infof("desktop: croc-p2p desktop app starting (relay=%s)", relayAddr())
 	return &App{
-		nodes:    make(map[string]*p2p.Node),
-		sessions: make(map[string]*roomSession),
+		nodes:      make(map[string]*p2p.Node),
+		sessions:   make(map[string]*roomSession),
+		hideWindow: runtime.WindowHide,
+		showWindow: runtime.WindowShow,
+		quitApp:    runtime.Quit,
 	}
 }
 
@@ -188,12 +198,18 @@ func NewApp() *App {
 // Wails lifecycle
 // ---------------------------------------------------------------------------
 
-// OnStartup stores the Wails context and starts the two emit tickers.
+// OnStartup stores the Wails context, starts the system tray, and starts the
+// two emit tickers.
 func (a *App) OnStartup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	tickCtx, cancel := context.WithCancel(ctx)
 	a.stopTicker = cancel
+	a.mu.Unlock()
+
+	stopTray := startSystemTray(a.ShowWindow, a.QuitApp)
+	a.mu.Lock()
+	a.trayStop = stopTray
 	a.mu.Unlock()
 
 	logging.Infof("desktop: app startup")
@@ -202,13 +218,72 @@ func (a *App) OnStartup(ctx context.Context) {
 	a.emit("relay:status", RelayInfo{Addr: relayAddr(), Online: true, RTTMs: 0})
 }
 
-// OnShutdown tears down every joined room node and stops the tickers.
+// OnBeforeClose intercepts the window close button (X) and hides the window to
+// the system tray instead of exiting, keeping room connections and seeding
+// running in the background.
+func (a *App) OnBeforeClose(ctx context.Context) bool {
+	if a.quitting.Load() {
+		return false
+	}
+	logging.Infof("desktop: hiding window to system tray")
+	a.mu.RLock()
+	hide := a.hideWindow
+	a.mu.RUnlock()
+	if hide != nil {
+		hide(ctx)
+	}
+	return true
+}
+
+// ShowWindow restores the application window from the system tray.
+func (a *App) ShowWindow() {
+	a.mu.RLock()
+	ctx := a.ctx
+	show := a.showWindow
+	a.mu.RUnlock()
+	if ctx != nil && show != nil {
+		show(ctx)
+	}
+}
+
+// QuitApp leaves every active room, removes the system tray icon, and exits.
+func (a *App) QuitApp() {
+	if !a.quitting.CompareAndSwap(false, true) {
+		return
+	}
+	logging.Infof("desktop: quitting application from system tray")
+
+	a.mu.RLock()
+	rooms := append([]string(nil), a.roomOrder...)
+	a.mu.RUnlock()
+	for _, roomID := range rooms {
+		_ = a.LeaveRoom(roomID)
+	}
+
+	a.mu.Lock()
+	stopTray := a.trayStop
+	a.trayStop = nil
+	ctx := a.ctx
+	quit := a.quitApp
+	a.mu.Unlock()
+
+	if stopTray != nil {
+		stopTray()
+	}
+	if ctx != nil && quit != nil {
+		quit(ctx)
+	}
+}
+
+// OnShutdown tears down every joined room node, stops the tray, and stops the tickers.
 func (a *App) OnShutdown(_ context.Context) {
 	logging.Infof("desktop: app shutdown")
 	a.mu.Lock()
 	if a.stopTicker != nil {
 		a.stopTicker()
 	}
+	stopTray := a.trayStop
+	a.trayStop = nil
 	toClose := make([]*p2p.Node, 0, len(a.nodes))
 	cancels := make([]context.CancelFunc, 0)
 	for _, sess := range a.sessions {
@@ -232,6 +307,9 @@ func (a *App) OnShutdown(_ context.Context) {
 
 	for _, cancel := range cancels {
 		cancel()
+	}
+	if stopTray != nil {
+		stopTray()
 	}
 	for _, node := range toClose {
 		_ = node.Close()

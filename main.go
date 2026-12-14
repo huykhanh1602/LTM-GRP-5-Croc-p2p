@@ -30,6 +30,7 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 9, G: 9, B: 11, A: 255},
 		AssetServer:      &assetserver.Options{Assets: frontend.Assets},
 		OnStartup:        app.OnStartup,
+		OnBeforeClose:    app.OnBeforeClose,
 		OnShutdown:       app.OnShutdown,
 		Bind:             []any{app},
 	})
