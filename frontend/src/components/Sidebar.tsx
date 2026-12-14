@@ -1,6 +1,16 @@
 import { useMemo } from "react";
-import { Activity, AlertTriangle, CheckCircle2, Download, Layers, Upload } from "lucide-react";
+import {
+    Activity,
+    AlertTriangle,
+    CheckCircle2,
+    Download,
+    Layers,
+    LogOut,
+    Upload,
+} from "lucide-react";
+import { api } from "../lib/bridge";
 import { shortId } from "../lib/format";
+import { useBitfieldStore } from "../store/bitfield";
 import { useSessionStore } from "../store/session";
 import { useTransferStore } from "../store/transfer";
 import { useUiStore } from "../store/ui";
@@ -43,11 +53,66 @@ export function Sidebar() {
         return { all, downloading, seeding, completed, error };
     }, [countsKey]);
 
-    const phase = useSessionStore((s) => s.phase);
-    const roomID = useSessionStore((s) => s.roomID);
-    const role = useSessionStore((s) => s.role);
-    const peersOnline = useSessionStore((s) => s.peersOnline);
+    const activeRoomID = useSessionStore((s) => s.roomID);
+    const rooms = useSessionStore((s) => s.rooms);
     const fingerprint = useSessionStore((s) => s.fingerprint);
+    const setRoom = useSessionStore((s) => s.setRoom);
+    const setRooms = useSessionStore((s) => s.setRooms);
+    const setFiles = useSessionStore((s) => s.setFiles);
+    const toast = useUiStore((s) => s.toast);
+
+    async function handleSwitchRoom(targetID: string) {
+        if (targetID === activeRoomID) return;
+        try {
+            const next = await api.switchRoom(targetID);
+            useTransferStore.getState().reset();
+            useBitfieldStore.getState().reset();
+            useUiStore.getState().selectFile("");
+            setRoom(next);
+            const [list, snapshot, files] = await Promise.all([
+                api.listRooms(),
+                api.getSnapshot(),
+                api.listFiles(),
+            ]);
+            setRooms(list);
+            setFiles(files ?? []);
+            if (snapshot.files?.length) {
+                useTransferStore.getState().applySnapshot(snapshot);
+            }
+        } catch (error) {
+            toast(error instanceof Error ? error.message : "Không thể chuyển phòng", "error");
+        }
+    }
+
+    async function handleLeaveRoom(targetID: string) {
+        try {
+            await api.leaveRoom(targetID);
+            const [next, list, snapshot, files] = await Promise.all([
+                api.roomStateNow(),
+                api.listRooms(),
+                api.getSnapshot(),
+                api.listFiles(),
+            ]);
+            setRooms(list);
+            setRoom(next);
+            if (next.phase === "empty") {
+                useTransferStore.getState().reset();
+                useBitfieldStore.getState().reset();
+                useUiStore.getState().selectFile("");
+            } else {
+                useTransferStore.getState().reset();
+                useBitfieldStore.getState().reset();
+                useUiStore.getState().selectFile("");
+                setFiles(files ?? []);
+                if (snapshot.files?.length) {
+                    useTransferStore.getState().applySnapshot(snapshot);
+                }
+            }
+            toast(`Đã rời phòng ${targetID}`, "info");
+        } catch (error) {
+            toast(error instanceof Error ? error.message : "Không thể rời phòng", "error");
+        }
+    }
 
     return (
         <aside className="flex min-h-0 flex-col border-r border-line bg-surface">
@@ -78,31 +143,85 @@ export function Sidebar() {
                 })}
             </nav>
 
-            <div className="mt-3 border-t border-line px-3 pb-1 pt-2 text-tiny font-medium text-muted">
-                Phòng
+            <div className="mt-3 flex items-center justify-between border-t border-line px-3 pb-1 pt-2 text-tiny font-medium text-muted">
+                <span>Phòng</span>
+                {rooms.length > 0 && (
+                    <span className="num rounded bg-app px-1.5 py-px text-tiny text-accent">
+                        {rooms.length}
+                    </span>
+                )}
             </div>
-            <div className="px-3 pb-2">
-                {phase === "empty" ? (
-                    <div className="flex items-center gap-1.5 text-tiny text-zinc-500">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-2">
+                {rooms.length === 0 ? (
+                    <div className="flex items-center gap-1.5 px-3 py-1 text-tiny text-zinc-500">
                         <Activity size={12} strokeWidth={1.5} />
                         Chưa tham gia phòng
                     </div>
                 ) : (
-                    <div className="space-y-1.5">
-                        <div className="truncate font-mono text-tiny text-ink" title={roomID}>
-                            {roomID}
-                        </div>
-                        <div className="flex items-center gap-2 text-tiny">
-                            <span
-                                className={`rounded border px-1.5 py-px ${role === "Coordinator" ? "border-accent/40 text-accent" : "border-line text-muted"}`}
-                            >
-                                {role}
-                            </span>
-                            <span className="flex items-center gap-1 text-muted">
-                                <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden />
-                                {peersOnline} online
-                            </span>
-                        </div>
+                    <div className="flex flex-col">
+                        {rooms.map((room) => {
+                            const active = room.roomID === activeRoomID;
+                            return (
+                                <div
+                                    key={room.roomID}
+                                    onClick={() => void handleSwitchRoom(room.roomID)}
+                                    role="button"
+                                    tabIndex={0}
+                                    onKeyDown={(event) => {
+                                        if (event.key === "Enter" || event.key === " ") {
+                                            event.preventDefault();
+                                            void handleSwitchRoom(room.roomID);
+                                        }
+                                    }}
+                                    className={`group flex cursor-pointer flex-col gap-1 px-3 py-2 text-left transition-colors duration-150 ${
+                                        active
+                                            ? "border-l-2 border-accent bg-hover text-ink"
+                                            : "border-l-2 border-transparent text-muted hover:bg-hover/70 hover:text-ink"
+                                    }`}
+                                >
+                                    <div className="flex items-center gap-1.5">
+                                        <span
+                                            className={`flex-1 truncate font-mono text-tiny ${
+                                                active ? "font-medium text-ink" : "text-muted group-hover:text-ink"
+                                            }`}
+                                            title={room.roomID}
+                                        >
+                                            {room.roomID}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            title={`Rời phòng ${room.roomID}`}
+                                            aria-label={`Rời phòng ${room.roomID}`}
+                                            onClick={(event) => {
+                                                event.stopPropagation();
+                                                void handleLeaveRoom(room.roomID);
+                                            }}
+                                            className="rounded p-0.5 text-zinc-500 opacity-70 transition-colors duration-150 hover:bg-app hover:text-danger hover:opacity-100"
+                                        >
+                                            <LogOut size={11} strokeWidth={1.75} />
+                                        </button>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 text-tiny">
+                                        <span
+                                            className={`rounded border px-1.5 py-px ${
+                                                room.role === "Coordinator"
+                                                    ? "border-accent/40 text-accent"
+                                                    : "border-line text-muted"
+                                            }`}
+                                        >
+                                            {room.role || "Peer"}
+                                        </span>
+                                        <span className="num ml-auto flex items-center gap-1 text-muted">
+                                            <span
+                                                className="h-1.5 w-1.5 rounded-full bg-ok"
+                                                aria-hidden
+                                            />
+                                            {room.peersOnline}
+                                        </span>
+                                    </div>
+                                </div>
+                            );
+                        })}
                     </div>
                 )}
             </div>

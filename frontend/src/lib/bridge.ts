@@ -10,13 +10,14 @@ import type {
 
 export interface EventMap {
     "session:state": RoomState;
-    "peer:event": { type: string; peer: PeerInfo };
+    "rooms:list": RoomState[];
+    "peer:event": { roomID?: string; type: string; peer: PeerInfo };
     "file:announce": FileMeta;
     "swarm:progress": Snapshot;
     "swarm:chunkmap": ChunkMapEvent;
-    "transfer:done": { fileID: string; path: string; sha256: string };
-    "transfer:error": { fileID: string; message: string };
-    "transfer:cancelled": { fileID: string };
+    "transfer:done": { roomID?: string; fileID: string; path: string; sha256: string };
+    "transfer:error": { roomID?: string; fileID: string; message: string };
+    "transfer:cancelled": { roomID?: string; fileID: string };
     "relay:status": RelayInfo;
 }
 
@@ -26,14 +27,20 @@ interface GoApp {
     GenerateRoomCode(): Promise<string>;
     CreateRoom(code: string): Promise<RoomState>;
     JoinRoom(code: string, secret: string): Promise<RoomState>;
-    LeaveRoom(): Promise<void>;
+    ListRooms(): Promise<RoomState[]>;
+    SwitchRoom(roomID: string): Promise<RoomState>;
+    LeaveRoom(roomID: string): Promise<void>;
     RoomStateNow(): Promise<RoomState>;
     PickFiles(): Promise<PickedFile[]>;
     PickSaveDir(): Promise<string>;
+    ShareFile(roomID: string, path: string): Promise<FileMeta>;
     ShareFiles(paths: string[]): Promise<FileMeta[]>;
+    GetFiles(roomID: string): Promise<FileMeta[]>;
     ListFiles(): Promise<FileMeta[]>;
+    GetPeers(roomID: string): Promise<PeerInfo[]>;
     ListPeers(): Promise<PeerInfo[]>;
     GetSwarmSnapshot(): Promise<Snapshot>;
+    DownloadFile(roomID: string, fileID: string, saveDir: string): Promise<string>;
     StartDownload(fileID: string, saveDir: string): Promise<string>;
     PauseDownload(fileID: string): Promise<void>;
     CancelDownload(fileID: string): Promise<void>;
@@ -68,14 +75,22 @@ export const api = {
     createRoom: (code: string): Promise<RoomState> => backendOrMock("CreateRoom", code),
     joinRoom: (code: string, secret: string): Promise<RoomState> =>
         backendOrMock("JoinRoom", code, secret),
-    leaveRoom: (): Promise<void> => backendOrMock("LeaveRoom"),
+    listRooms: (): Promise<RoomState[]> => backendOrMock("ListRooms"),
+    switchRoom: (roomID: string): Promise<RoomState> => backendOrMock("SwitchRoom", roomID),
+    leaveRoom: (roomID = ""): Promise<void> => backendOrMock("LeaveRoom", roomID),
     roomStateNow: (): Promise<RoomState> => backendOrMock("RoomStateNow"),
     pickFiles: (): Promise<PickedFile[]> => backendOrMock("PickFiles"),
     pickSaveDir: (): Promise<string> => backendOrMock("PickSaveDir"),
+    shareFile: (roomID: string, path: string): Promise<FileMeta> =>
+        backendOrMock("ShareFile", roomID, path),
     shareFiles: (paths: string[]): Promise<FileMeta[]> => backendOrMock("ShareFiles", paths),
+    getFiles: (roomID = ""): Promise<FileMeta[]> => backendOrMock("GetFiles", roomID),
     listFiles: (): Promise<FileMeta[]> => backendOrMock("ListFiles"),
+    getPeers: (roomID = ""): Promise<PeerInfo[]> => backendOrMock("GetPeers", roomID),
     listPeers: (): Promise<PeerInfo[]> => backendOrMock("ListPeers"),
     getSnapshot: (): Promise<Snapshot> => backendOrMock("GetSwarmSnapshot"),
+    downloadFile: (roomID: string, fileID: string, saveDir: string): Promise<string> =>
+        backendOrMock("DownloadFile", roomID, fileID, saveDir),
     startDownload: (fileID: string, saveDir: string): Promise<string> =>
         backendOrMock("StartDownload", fileID, saveDir),
     pauseDownload: (fileID: string): Promise<void> => backendOrMock("PauseDownload", fileID),
@@ -129,6 +144,7 @@ type AnyHandler = (payload: unknown) => void;
 const mockHandlers = new Map<string, Set<AnyHandler>>();
 const mock: {
     room: RoomState;
+    rooms: Map<string, RoomState>;
     files: Map<string, FileMeta>;
     progress: Map<string, { done: number; status: string; downBps: number }>;
     timer: number | null;
@@ -144,6 +160,7 @@ const mock: {
         peersOnline: 0,
         phase: "empty",
     },
+    rooms: new Map(),
     files: new Map(),
     progress: new Map(),
     timer: null,
@@ -218,6 +235,7 @@ function mockSnapshot(): Snapshot {
     );
     return {
         seq: mock.seq,
+        roomID: mock.room.roomID,
         phase: mock.room.phase,
         files,
         peers,
@@ -296,15 +314,29 @@ function mockCall<K extends keyof GoApp>(method: K, args: unknown[]): Promise<un
                 mockEmit("file:announce", seed);
                 mockEmit("swarm:progress", mockSnapshot());
             }
+            mock.rooms.set(mock.room.roomID, mock.room);
+            mockEmit("rooms:list", [...mock.rooms.values()]);
             mockEmit("session:state", mock.room);
+            return Promise.resolve(mock.room);
+        }
+        case "ListRooms":
+            return Promise.resolve([...mock.rooms.values()]);
+        case "SwitchRoom": {
+            const target = mock.rooms.get(code);
+            if (!target) return Promise.reject(new Error(`Không tìm thấy phòng ${code}`));
+            mock.room = target;
+            mockEmit("session:state", mock.room);
+            mockEmit("swarm:progress", mockSnapshot());
             return Promise.resolve(mock.room);
         }
         case "RoomStateNow":
             return Promise.resolve(mock.room);
         case "GetSwarmSnapshot":
             return Promise.resolve(mockSnapshot());
+        case "GetFiles":
         case "ListFiles":
             return Promise.resolve([...mock.files.values()]);
+        case "GetPeers":
         case "ListPeers":
             return Promise.resolve([]);
         case "PickFiles": {
@@ -383,19 +415,26 @@ function mockCall<K extends keyof GoApp>(method: K, args: unknown[]): Promise<un
             emitMap();
             return Promise.resolve();
         }
-        case "LeaveRoom":
-            mock.room = {
-                roomID: "",
-                code: "",
-                selfID: "",
-                coordinatorID: "",
-                role: "",
-                fingerprint: "",
-                peersOnline: 0,
-                phase: "empty",
-            };
+        case "LeaveRoom": {
+            const targetID = code || mock.room.roomID;
+            mock.rooms.delete(targetID);
+            const remaining = [...mock.rooms.values()];
+            if (mock.room.roomID === targetID) {
+                mock.room = remaining[0] ?? {
+                    roomID: "",
+                    code: "",
+                    selfID: "",
+                    coordinatorID: "",
+                    role: "",
+                    fingerprint: "",
+                    peersOnline: 0,
+                    phase: "empty",
+                };
+            }
+            mockEmit("rooms:list", remaining);
             mockEmit("session:state", mock.room);
             return Promise.resolve();
+        }
         case "GetRelayInfo":
             return Promise.resolve({ addr: "croc.schollz.com", online: true, rttMs: 38 });
         case "CopyText":
