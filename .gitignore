@@ -6,7 +6,9 @@
 /bin/
 /dist/
 /release/
-/build/
+# Ignore build outputs but keep the source app icon for //go:embed + Wails.
+/build/*
+!/build/appicon.png
 /frontend/package.json.md5
 *.exe
 *.zip

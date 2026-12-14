@@ -17,7 +17,19 @@ const (
 )
 
 func main() {
+	// Single-instance guard: only the first launch owns the p2p node. A second
+	// launch asks the running instance to surface its window and exits without
+	// creating a duplicate window or network node.
+	instance, primary := startSingleInstance()
+	if !primary {
+		_ = notifyExistingInstance()
+		return
+	}
+	defer instance.Release()
+
 	app := NewApp()
+	app.setInstanceReleaser(instance.Release)
+	instance.Serve(app.ShowWindow)
 
 	err := wails.Run(&options.App{
 		Title:            "croc-p2p",

@@ -170,9 +170,10 @@ type App struct {
 	seq         uint64
 	lastRooms   []RoomState
 
-	stopTicker context.CancelFunc
-	trayStop   func()
-	quitting   atomic.Bool
+	stopTicker      context.CancelFunc
+	trayStop        func()
+	releaseInstance func()
+	quitting        atomic.Bool
 
 	hideWindow func(context.Context)
 	showWindow func(context.Context)
@@ -189,9 +190,28 @@ func NewApp() *App {
 		nodes:      make(map[string]*p2p.Node),
 		sessions:   make(map[string]*roomSession),
 		hideWindow: runtime.WindowHide,
-		showWindow: runtime.WindowShow,
+		showWindow: restoreWindow,
 		quitApp:    runtime.Quit,
 	}
+}
+
+// setInstanceReleaser registers the callback that frees the single-instance
+// lock when the application exits.
+func (a *App) setInstanceReleaser(fn func()) {
+	a.mu.Lock()
+	a.releaseInstance = fn
+	a.mu.Unlock()
+}
+
+// restoreWindow unminimises, shows, and raises the main window to the top of
+// the screen stack so a second launch or tray click is always visible.
+func restoreWindow(ctx context.Context) {
+	runtime.WindowUnminimise(ctx)
+	runtime.WindowShow(ctx)
+	// Toggle always-on-top to pull the window above other applications, then
+	// immediately release so it stays a normal window.
+	runtime.WindowSetAlwaysOnTop(ctx, true)
+	runtime.WindowSetAlwaysOnTop(ctx, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -263,12 +283,17 @@ func (a *App) QuitApp() {
 	a.mu.Lock()
 	stopTray := a.trayStop
 	a.trayStop = nil
+	release := a.releaseInstance
+	a.releaseInstance = nil
 	ctx := a.ctx
 	quit := a.quitApp
 	a.mu.Unlock()
 
 	if stopTray != nil {
 		stopTray()
+	}
+	if release != nil {
+		release()
 	}
 	if ctx != nil && quit != nil {
 		quit(ctx)
@@ -284,6 +309,8 @@ func (a *App) OnShutdown(_ context.Context) {
 	}
 	stopTray := a.trayStop
 	a.trayStop = nil
+	release := a.releaseInstance
+	a.releaseInstance = nil
 	toClose := make([]*p2p.Node, 0, len(a.nodes))
 	cancels := make([]context.CancelFunc, 0)
 	for _, sess := range a.sessions {
@@ -310,6 +337,9 @@ func (a *App) OnShutdown(_ context.Context) {
 	}
 	if stopTray != nil {
 		stopTray()
+	}
+	if release != nil {
+		release()
 	}
 	for _, node := range toClose {
 		_ = node.Close()
@@ -1287,6 +1317,16 @@ func newRoomCode() (string, error) {
 // Rate meter
 // ---------------------------------------------------------------------------
 
+const (
+	// rateEMAAlpha weights the newest sample in the exponential moving average.
+	// With updates every 150ms, alpha=0.2 smooths the displayed speed without
+	// making it feel laggy.
+	rateEMAAlpha = 0.2
+	// rateIdleReset zeroes a rate after this much silence so a finished
+	// transfer settles to 0 B/s instead of asymptotically approaching it.
+	rateIdleReset = time.Second
+)
+
 type rateMeter struct {
 	last        time.Time
 	lastBytes   map[string]int64
@@ -1297,32 +1337,82 @@ type rateMeter struct {
 	peerDownMap map[string]float64
 	peerUpMap   map[string]float64
 	chunkSize   int64
+
+	downActive     map[string]time.Time
+	upActive       map[string]time.Time
+	peerDownActive map[string]time.Time
+	peerUpActive   map[string]time.Time
 }
 
 func newRateMeter() *rateMeter {
 	return &rateMeter{
-		lastBytes:   make(map[string]int64),
-		lastFetched: make(map[string]int),
-		lastServed:  make(map[string]int),
-		down:        make(map[string]float64),
-		up:          make(map[string]float64),
-		peerDownMap: make(map[string]float64),
-		peerUpMap:   make(map[string]float64),
-		chunkSize:   int64(protocol.ChunkSize),
+		lastBytes:      make(map[string]int64),
+		lastFetched:    make(map[string]int),
+		lastServed:     make(map[string]int),
+		down:           make(map[string]float64),
+		up:             make(map[string]float64),
+		peerDownMap:    make(map[string]float64),
+		peerUpMap:      make(map[string]float64),
+		downActive:     make(map[string]time.Time),
+		upActive:       make(map[string]time.Time),
+		peerDownActive: make(map[string]time.Time),
+		peerUpActive:   make(map[string]time.Time),
+		chunkSize:      int64(protocol.ChunkSize),
 	}
 }
 
-// update recomputes bytes/second for every file and peer. It returns the
-// per-file download and upload rates.
+// emaStep advances an exponential moving average by one sample.
+func emaStep(prev, sample float64) float64 {
+	return rateEMAAlpha*sample + (1-rateEMAAlpha)*prev
+}
+
+// smooth applies the EMA to prev and clamps it to zero once the key has been
+// idle for at least rateIdleReset.
+func smooth(prev, sample float64, now time.Time, lastActive map[string]time.Time, key string) float64 {
+	if sample > 0 {
+		lastActive[key] = now
+		return emaStep(prev, sample)
+	}
+	if t, ok := lastActive[key]; ok && now.Sub(t) >= rateIdleReset {
+		delete(lastActive, key)
+		return 0
+	}
+	return emaStep(prev, 0)
+}
+
+// update recomputes bytes/second for every file and peer, smoothed with a
+// 150ms-cycle EMA so the UI numbers no longer jitter. It returns the per-file
+// download and upload rates.
 func (r *rateMeter) update(now time.Time, node *p2p.Node, metas []protocol.FileMeta) (map[string]float64, map[string]float64) {
-	if r.last.IsZero() || now.Sub(r.last) < 50*time.Millisecond {
+	if r.last.IsZero() {
+		// Seed baselines from the current counters so the first real sample
+		// reports 0 instead of a spike made of already-transferred bytes.
 		r.last = now
+		fetched, served := node.TransferStats()
+		for _, meta := range metas {
+			if stats, err := node.ChunkStats(meta.ID); err == nil {
+				r.lastBytes[meta.ID] = stats.BytesDone
+			}
+		}
+		for peerID, count := range fetched {
+			r.lastFetched[peerID] = count
+		}
+		for peerID, count := range served {
+			r.lastServed[peerID] = count
+		}
 		return r.down, r.up
 	}
 	dt := now.Sub(r.last).Seconds()
+	if dt < 0.05 {
+		// Ignore on-demand snapshots that arrive between ticker cycles without
+		// disturbing the EMA cadence.
+		return r.down, r.up
+	}
 	r.last = now
 
 	fetched, served := node.TransferStats()
+
+	// Per-file download rate.
 	for _, meta := range metas {
 		stats, err := node.ChunkStats(meta.ID)
 		if err != nil {
@@ -1334,34 +1424,53 @@ func (r *rateMeter) update(now time.Time, node *p2p.Node, metas []protocol.FileM
 			delta = 0
 		}
 		r.lastBytes[meta.ID] = stats.BytesDone
-		r.down[meta.ID] = float64(delta) / dt
+		inst := float64(delta) / dt
+		r.down[meta.ID] = smooth(r.down[meta.ID], inst, now, r.downActive, meta.ID)
 		if meta.ChunkSize > 0 {
 			r.chunkSize = int64(meta.ChunkSize)
 		}
 	}
 
+	// Per-peer download rate, including peers that stopped appearing.
+	seenDown := make(map[string]bool, len(fetched))
 	for peerID, count := range fetched {
+		seenDown[peerID] = true
 		prev := r.lastFetched[peerID]
+		var inst float64
 		if count > prev {
-			r.peerDownMap[peerID] = float64(count-prev) * float64(r.chunkSize) / dt
-		} else {
-			r.peerDownMap[peerID] = 0
+			inst = float64(count-prev) * float64(r.chunkSize) / dt
 		}
 		r.lastFetched[peerID] = count
+		r.peerDownMap[peerID] = smooth(r.peerDownMap[peerID], inst, now, r.peerDownActive, peerID)
 	}
-	upByFile := make(map[string]float64, len(metas))
+	for peerID := range r.peerDownMap {
+		if !seenDown[peerID] {
+			r.peerDownMap[peerID] = smooth(r.peerDownMap[peerID], 0, now, r.peerDownActive, peerID)
+		}
+	}
+
+	// Per-peer upload rate, including peers that stopped appearing.
+	seenUp := make(map[string]bool, len(served))
 	for peerID, count := range served {
+		seenUp[peerID] = true
 		prev := r.lastServed[peerID]
+		var inst float64
 		if count > prev {
-			r.peerUpMap[peerID] = float64(count-prev) * float64(r.chunkSize) / dt
-		} else {
-			r.peerUpMap[peerID] = 0
+			inst = float64(count-prev) * float64(r.chunkSize) / dt
 		}
 		r.lastServed[peerID] = count
+		r.peerUpMap[peerID] = smooth(r.peerUpMap[peerID], inst, now, r.peerUpActive, peerID)
 	}
+	for peerID := range r.peerUpMap {
+		if !seenUp[peerID] {
+			r.peerUpMap[peerID] = smooth(r.peerUpMap[peerID], 0, now, r.peerUpActive, peerID)
+		}
+	}
+
 	// Distribute the upload rate evenly across the files this node holds; the
 	// per-chunk request protocol does not tag responses with a file, and a
 	// split is more truthful than showing 0 everywhere.
+	upByFile := make(map[string]float64, len(metas))
 	if len(metas) > 0 {
 		var total float64
 		for _, rate := range r.peerUpMap {
@@ -1369,7 +1478,8 @@ func (r *rateMeter) update(now time.Time, node *p2p.Node, metas []protocol.FileM
 		}
 		share := total / float64(len(metas))
 		for _, meta := range metas {
-			upByFile[meta.ID] = share
+			r.up[meta.ID] = smooth(r.up[meta.ID], share, now, r.upActive, meta.ID)
+			upByFile[meta.ID] = r.up[meta.ID]
 		}
 	}
 	r.up = upByFile

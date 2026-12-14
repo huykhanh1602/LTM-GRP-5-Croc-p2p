@@ -3,6 +3,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
+	"image"
+	"image/png"
 	"runtime"
 	"sync"
 	"syscall"
@@ -58,8 +62,10 @@ var (
 	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
 	procPostMessageW       = user32.NewProc("PostMessageW")
 	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
-	procLoadImageW         = user32.NewProc("LoadImageW")
-	procLoadIconW          = user32.NewProc("LoadIconW")
+	procLoadImageW                = user32.NewProc("LoadImageW")
+	procLoadIconW                 = user32.NewProc("LoadIconW")
+	procCreateIconFromResourceEx  = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon               = user32.NewProc("DestroyIcon")
 	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
 	procAppendMenuW        = user32.NewProc("AppendMenuW")
 	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
@@ -124,10 +130,11 @@ type notifyIconDataW struct {
 }
 
 type trayInstance struct {
-	hwnd   uintptr
-	nid    notifyIconDataW
-	onShow func()
-	onQuit func()
+	hwnd      uintptr
+	nid       notifyIconDataW
+	ownsIcon  bool
+	onShow    func()
+	onQuit    func()
 }
 
 var (
@@ -172,9 +179,14 @@ func startSystemTray(onShow, onQuit func()) func() {
 			return
 		}
 
-		// Load the app's own embedded icon (resource ID 1 in Wails builds),
-		// falling back to the standard Windows application icon.
-		hIcon, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, 0, 0, lrDefaultSize|lrShared)
+		// Prefer the icon embedded directly in the binary (//go:embed), so the
+		// tray matches the EXE icon even when compiled without Wails resources.
+		// Fall back to the resource icon, then the stock Windows application icon.
+		hIcon := hiconFromPNG(appIconPNG, 32)
+		ownsIcon := hIcon != 0
+		if hIcon == 0 {
+			hIcon, _, _ = procLoadImageW.Call(hInst, 1, imageIcon, 0, 0, lrDefaultSize|lrShared)
+		}
 		if hIcon == 0 {
 			hIcon, _, _ = procLoadIconW.Call(0, idiApplication)
 		}
@@ -191,10 +203,11 @@ func startSystemTray(onShow, onQuit func()) func() {
 
 		trayMu.Lock()
 		trayState = &trayInstance{
-			hwnd:   hwnd,
-			nid:    nid,
-			onShow: onShow,
-			onQuit: onQuit,
+			hwnd:     hwnd,
+			nid:      nid,
+			ownsIcon: ownsIcon,
+			onShow:   onShow,
+			onQuit:   onQuit,
 		}
 		trayMu.Unlock()
 
@@ -214,6 +227,9 @@ func startSystemTray(onShow, onQuit func()) func() {
 		trayMu.Lock()
 		if trayState != nil && trayState.hwnd == hwnd {
 			procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&trayState.nid)))
+			if trayState.ownsIcon && trayState.nid.hIcon != 0 {
+				procDestroyIcon.Call(trayState.nid.hIcon)
+			}
 			trayState = nil
 		}
 		trayMu.Unlock()
@@ -304,4 +320,112 @@ func showTrayMenu(hwnd uintptr) {
 	if cmd != 0 {
 		procPostMessageW.Call(hwnd, wmCommand, cmd, 0)
 	}
+}
+
+// hiconFromPNG decodes a PNG embedded in the binary and converts it into a
+// 32bpp HICON usable by Shell_NotifyIconW. The image is box-filtered down to
+// size×size so the tray icon stays crisp on high-DPI displays.
+func hiconFromPNG(pngData []byte, size int) uintptr {
+	if len(pngData) == 0 || size <= 0 {
+		return 0
+	}
+	img, err := png.Decode(bytes.NewReader(pngData))
+	if err != nil {
+		return 0
+	}
+	pixels := resizeRGBA(img, size) // straight-alpha RGBA, top-down
+
+	rowMask := ((size + 31) / 32) * 4
+	xorSize := size * size * 4
+	andSize := rowMask * size
+	buf := make([]byte, 40+xorSize+andSize)
+
+	le := binary.LittleEndian
+	le.PutUint32(buf[0:], 40)             // biSize
+	le.PutUint32(buf[4:], uint32(size))   // biWidth
+	le.PutUint32(buf[8:], uint32(size*2)) // biHeight (XOR + AND stacked)
+	le.PutUint16(buf[12:], 1)             // biPlanes
+	le.PutUint16(buf[14:], 32)            // biBitCount
+	le.PutUint32(buf[16:], 0)             // biCompression = BI_RGB
+	le.PutUint32(buf[20:], uint32(xorSize+andSize))
+
+	// XOR pixel data (BGRA, bottom-up).
+	for y := 0; y < size; y++ {
+		srcY := size - 1 - y
+		for x := 0; x < size; x++ {
+			si := (srcY*size + x) * 4
+			di := 40 + (y*size+x)*4
+			buf[di] = pixels[si+2]   // B
+			buf[di+1] = pixels[si+1] // G
+			buf[di+2] = pixels[si]   // R
+			buf[di+3] = pixels[si+3] // A
+		}
+	}
+
+	// AND mask (1bpp, bottom-up, rows padded to 32 bits). 1 = transparent.
+	andOff := 40 + xorSize
+	for y := 0; y < size; y++ {
+		srcY := size - 1 - y
+		rowOff := andOff + y*rowMask
+		for x := 0; x < size; x++ {
+			if pixels[(srcY*size+x)*4+3] < 128 {
+				buf[rowOff+x/8] |= 1 << uint(7-x%8)
+			}
+		}
+	}
+
+	hIcon, _, _ := procCreateIconFromResourceEx.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		1,          // fIcon = TRUE
+		0x00030000, // dwVer
+		uintptr(size),
+		uintptr(size),
+		0, // LR_DEFAULTCOLOR
+	)
+	return hIcon
+}
+
+// resizeRGBA box-filters src into a size×size straight-alpha RGBA buffer.
+func resizeRGBA(src image.Image, size int) []byte {
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	out := make([]byte, size*size*4)
+	if sw <= 0 || sh <= 0 {
+		return out
+	}
+	for y := 0; y < size; y++ {
+		y0 := b.Min.Y + y*sh/size
+		y1 := b.Min.Y + (y+1)*sh/size
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for x := 0; x < size; x++ {
+			x0 := b.Min.X + x*sw/size
+			x1 := b.Min.X + (x+1)*sw/size
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var sr, sg, sb, sa float64
+			count := float64((x1 - x0) * (y1 - y0))
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					r, g, bb, a := src.At(sx, sy).RGBA()
+					sr += float64(r)
+					sg += float64(g)
+					sb += float64(bb)
+					sa += float64(a)
+				}
+			}
+			ar, ag, ab, aa := sr/count, sg/count, sb/count, sa/count
+			di := (y*size + x) * 4
+			if aa > 0 {
+				out[di] = uint8((ar/aa)*255 + 0.5)
+				out[di+1] = uint8((ag/aa)*255 + 0.5)
+				out[di+2] = uint8((ab/aa)*255 + 0.5)
+				out[di+3] = uint8(aa/257 + 0.5)
+			}
+		}
+	}
+	return out
 }

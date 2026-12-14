@@ -19,8 +19,6 @@ const COLUMNS =
 
 export function TransferTable() {
     const filter = useUiStore((s) => s.activeFilter);
-    const selectedFileID = useUiStore((s) => s.selectedFileID);
-    const selectFile = useUiStore((s) => s.selectFile);
     const phase = useTransferStore((s) => s.phase);
 
     // Join the filtered ids into one primitive so the table header only
@@ -50,14 +48,7 @@ export function TransferTable() {
                 {ids.length === 0 ? (
                     <EmptyState phase={phase} />
                 ) : (
-                    ids.map((id) => (
-                        <TransferRow
-                            key={id}
-                            id={id}
-                            selected={id === selectedFileID}
-                            onSelect={() => selectFile(id)}
-                        />
-                    ))
+                    ids.map((id) => <TransferRow key={id} id={id} />)
                 )}
             </div>
         </section>
@@ -81,11 +72,12 @@ function EmptyState({ phase }: { phase: string }) {
 
 interface RowProps {
     id: string;
-    selected: boolean;
-    onSelect: () => void;
 }
 
-const TransferRow = memo(function TransferRow({ id, selected, onSelect }: RowProps) {
+const TransferRow = memo(function TransferRow({ id }: RowProps) {
+    // Row selection lives in the store and is read inside the row so the
+    // parent table does not pass fresh closures (which would defeat memo).
+    const selected = useUiStore((s) => s.selectedFileID === id);
     // Only identity/formatting fields go through React state; every per-tick
     // number is painted straight into the DOM refs below.
     const name = useTransferStore((s) => s.rows[id]?.name ?? "");
@@ -144,9 +136,12 @@ const TransferRow = memo(function TransferRow({ id, selected, onSelect }: RowPro
         <div
             role="row"
             tabIndex={0}
-            onClick={onSelect}
+            onClick={() => useUiStore.getState().selectFile(id)}
             onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") onSelect();
+                if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    useUiStore.getState().selectFile(id);
+                }
             }}
             className={`${COLUMNS} group cursor-default border-b border-line/40 px-3 py-[7px] text-table transition-colors duration-150 ${
                 selected

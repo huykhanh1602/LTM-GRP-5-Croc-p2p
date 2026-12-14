@@ -1,4 +1,4 @@
-CROC-P2P v1.0.6 - HUONG DAN SU DUNG NHANH
+CROC-P2P v2.0.0 - HUONG DAN SU DUNG NHANH
 ==========================================
 
 Goi gom:
@@ -11,6 +11,9 @@ Goi gom:
    - Tham gia phong: nhap dung Room ID + mat khau, bam Join.
    - Chia se tep: chon Share, tro toi tep can gui.
    - Tai tep: chon tep trong danh sach roi Download.
+   - Dong cua so (X) se an xuong khay he thong; bam icon khay de mo lai,
+     chuot phai chon "Thoat han" de thoat that su.
+   - Chi chay mot phien: mo lai croc-p2p-desktop.exe se dua cua so cu len.
 
 2) DONG LENH (CLI)
    Tao phong (coordinator):
